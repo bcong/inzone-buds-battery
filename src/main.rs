@@ -25,6 +25,7 @@ fn main() {
     let Some(show_again) = first_instance() else {
         return; // 이미 떠 있는 쪽이 창을 보여 준다
     };
+    tray::move_autostart();
     gpui_kit::application()
         .with_assets(view::Icons)
         .with_quit_mode(QuitMode::Explicit)
@@ -119,9 +120,9 @@ fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App
 fn first_instance() -> Option<isize> {
     // 개발용 빌드는 쓰고 있는 프로그램과 따로 뜬다
     const NAME: PCWSTR = if cfg!(debug_assertions) {
-        w!("InzoneBattery.Debug")
+        w!("InzoneDesk.Debug")
     } else {
-        w!("InzoneBattery.Show")
+        w!("InzoneDesk.Show")
     };
     // SAFETY: 이름 있는 이벤트를 만들거나 연다. 처음이면 프로그램이 끝날 때까지 일부러 닫지 않는다.
     unsafe {

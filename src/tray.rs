@@ -16,7 +16,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "InzoneBattery";
+const RUN_NAME: &str = "InzoneDesk";
+/// 1.2까지 쓰던 이름
+const OLD_RUN_NAME: &str = "InzoneBattery";
 
 pub struct Tray {
     icon: TrayIcon,
@@ -175,6 +177,21 @@ pub fn autostarts() -> bool {
     windows_registry::CURRENT_USER
         .open(RUN_KEY)
         .is_ok_and(|key| key.get_string(RUN_NAME).is_ok())
+}
+
+/// 옛 이름으로 켜 둔 자동 실행을 지금 실행 파일로 옮긴다.
+pub fn move_autostart() {
+    // 개발용 빌드가 쓰고 있는 프로그램의 자동 실행을 가져가지 않게 한다
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let run = windows_registry::CURRENT_USER.create(RUN_KEY);
+    if let Ok(key) = run
+        && key.get_string(OLD_RUN_NAME).is_ok()
+        && write_autostart(true).is_ok()
+    {
+        let _ = key.remove_value(OLD_RUN_NAME);
+    }
 }
 
 pub fn write_autostart(on: bool) -> Result<()> {

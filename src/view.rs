@@ -435,7 +435,7 @@ impl View {
                     .child(if syncing {
                         "설정 동기화"
                     } else {
-                        "INZONE Buds"
+                        "INZONE Desk"
                     }),
             );
         if let Some(source) = source.filter(|_| !syncing) {

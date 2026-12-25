@@ -1,4 +1,4 @@
-# INZONE Buds Battery
+# INZONE Desk
 
 소니 INZONE Buds 여러 대의 배터리와 설정을 한 창에서 동시에 보여 주는 Windows용 프로그램입니다. INZONE Hub는 한 번에 한 대만 보여 주지만, 이 프로그램은 PC에 꽂힌 USB 동글을 모두 읽습니다.
 
@@ -23,8 +23,8 @@
 
 ## 사용법
 
-1. [Releases](../../releases/latest)에서 `inzone-battery.exe`를 받아 원하는 폴더에 둡니다.
-2. 실행합니다. 설치할 필요가 없고 INZONE Hub와 함께 켜 두어도 됩니다.
+1. [Releases](../../releases/latest)에서 `inzone-desk.exe`를 받아 원하는 폴더에 둡니다.
+2. 실행합니다. 설치할 필요가 없고 INZONE Hub와 함께 켜 두어도 됩니다. `inzone-battery.exe`를 쓰던 중이면 끄고 지운 뒤 같은 폴더에 두면 설정이 이어집니다.
 3. 처음 켜면 이름 안내가 한 번 나옵니다. 확인을 누르면 Windows 소리 장치 이름이 버즈 이름과 같아집니다.
 
 아이콘 위에 마우스를 올리면 이름이 나옵니다. 서명되지 않은 파일이라 Windows SmartScreen 경고가 뜰 수 있습니다. 직접 빌드해서 써도 됩니다.
@@ -59,7 +59,7 @@
 cargo build --release
 ```
 
-결과는 `target\release\inzone-battery.exe`입니다. 화면은 [GPUI](https://crates.io/crates/gpui-kit)로 그립니다.
+결과는 `target\release\inzone-desk.exe`입니다. 화면은 [GPUI](https://crates.io/crates/gpui-kit)로 그립니다.
 
 ## 참여
 
