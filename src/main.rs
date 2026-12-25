@@ -1,4 +1,5 @@
-//! 소니 INZONE Buds 두 대의 배터리를 동시에 보여 주는 작은 창. 버즈에는 읽기 요청만 보낸다.
+//! 소니 INZONE Buds 여러 대의 배터리와 설정을 동시에 보여 주는 작은 창.
+//! 버즈에는 읽기 요청을 보내고, 설정은 사용자가 동기화를 눌렀을 때만 바꾼다.
 // 배포 빌드에서는 콘솔 창을 띄우지 않는다.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -8,6 +9,7 @@ mod dongles;
 mod drain;
 mod monitor;
 mod protocol;
+mod settings;
 mod store;
 mod tray;
 mod view;
@@ -17,13 +19,14 @@ use gpui_kit::*;
 use tray::Tray;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
-use windows_core::{Owned, w};
+use windows_core::{Owned, PCWSTR, w};
 
 fn main() {
     let Some(show_again) = first_instance() else {
         return; // 이미 떠 있는 쪽이 창을 보여 준다
     };
     gpui_kit::application()
+        .with_assets(view::Icons)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
@@ -40,7 +43,13 @@ fn main() {
                 }
             });
             let battery = cx.new(|_| Battery::new(sender.clone()));
-            let tray = match Tray::new(&battery.read(cx).saved, sender.clone(), clicks) {
+            let tray = match Tray::new(
+                &battery.read(cx).saved,
+                sender.clone(),
+                clicks,
+                battery.read(cx).main_color(),
+                cx,
+            ) {
                 Ok(tray) => std::rc::Rc::new(tray),
                 Err(error) => {
                     eprintln!("작업 표시줄 아이콘을 만들 수 없습니다: {error:#}");
@@ -51,7 +60,9 @@ fn main() {
 
             let tooltip = tray.clone();
             cx.observe(&battery, move |battery, cx| {
-                tooltip.set_tooltip(&battery.read(cx).tooltip())
+                let battery = battery.read(cx);
+                tooltip.set_tooltip(&battery.tooltip());
+                tooltip.set_color(battery.main_color(), cx);
             })
             .detach();
             let menu = tray.clone();
@@ -78,27 +89,43 @@ fn main() {
 }
 
 fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App) {
+    let option = matches!(message, Message::Menu(_));
     battery.update(cx, |battery, cx| match message {
         Message::Scanned(found) => battery.scanned(found, cx),
         Message::Dongle(session, event) => battery.received(session, event, cx),
         Message::Toggle | Message::Menu(MenuAction::Toggle) => battery.toggle(cx),
         Message::Show => battery.show(cx),
+        Message::Notify { title, text } => tray.notify(&title, &text),
+        Message::Menu(MenuAction::FullAlert(on)) => battery.set_full_alert(on),
         Message::Menu(MenuAction::OnTop(on)) => battery.set_on_top(on, cx),
         Message::Menu(MenuAction::AutoSwitch(on)) => battery.set_auto_switch(on),
-        Message::Menu(MenuAction::Autostart(on)) => tray.set_autostart(on),
+        Message::Menu(MenuAction::Autostart(on)) => {
+            // 실패하면 아래에서 체크가 실제 상태로 돌아온다
+            let _ = tray::write_autostart(on);
+        }
         Message::Menu(MenuAction::Quit) => {
             battery.saved.save();
             cx.quit();
         }
         Message::WindowMenu => {}
     });
+    if option {
+        tray.show_state(&battery.read(cx).saved);
+        battery.update(cx, |_, cx| cx.notify());
+    }
 }
 
 /// 처음 켠 것이면 "다시 켰음"을 알리는 이벤트 핸들을 준다. 이미 떠 있으면 그쪽에 알리고 `None`.
 fn first_instance() -> Option<isize> {
+    // 개발용 빌드는 쓰고 있는 프로그램과 따로 뜬다
+    const NAME: PCWSTR = if cfg!(debug_assertions) {
+        w!("InzoneBattery.Debug")
+    } else {
+        w!("InzoneBattery.Show")
+    };
     // SAFETY: 이름 있는 이벤트를 만들거나 연다. 처음이면 프로그램이 끝날 때까지 일부러 닫지 않는다.
     unsafe {
-        let event = CreateEventW(None, false, false, w!("InzoneBattery.Show")).ok()?;
+        let event = CreateEventW(None, false, false, NAME).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = SetEvent(*Owned::new(event));
             return None;

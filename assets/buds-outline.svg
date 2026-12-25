@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="180" height="116" viewBox="0 2 180 116">
+  <defs>
+    <g id="bud" fill="none" stroke="#LINE" stroke-width="2.2" stroke-linecap="round">
+      <rect x="-23" y="-47" width="46" height="94" rx="23"/>
+      <rect x="-14" y="-18" width="28" height="56" rx="14"/>
+      <circle cx="0" cy="24" r="8"/>
+      <path d="M27 -26q2 5 2 11v28q0 6 -2 11"/>
+    </g>
+  </defs>
+  <use xlink:href="#bud" transform="translate(52 60) rotate(20)"/>
+  <use xlink:href="#bud" transform="translate(128 60) scale(-1 1) rotate(20)"/>
+</svg>

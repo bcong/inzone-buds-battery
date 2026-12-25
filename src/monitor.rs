@@ -1,6 +1,9 @@
-//! 동글 하나와 대화하는 스레드. 배터리는 1분마다, 연결 여부는 2초마다 묻고 그 사이 오는 알림도 받는다.
+//! 동글 하나와 대화하는 스레드. 연결 여부는 2초마다, 배터리는 1분마다 묻고 그 사이 오는 알림도 받는다.
 
-use crate::protocol::{self, REPORT_SIZE, Reply};
+use crate::protocol::{self, BATTERY, FIRMWARE, MODEL, PARTS, REPORT_SIZE, Reply};
+use crate::settings::{CALL_SWITCH, DESTINATION, TOUCH, Values};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
@@ -15,85 +18,188 @@ use windows_core::{Error, HSTRING, Owned, PCWSTR, Result};
 
 const LINK_EVERY: Duration = Duration::from_secs(2);
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
-const REPLY_WAIT: Duration = Duration::from_secs(3);
+/// 바뀌면 이어폰이 알려 주므로 놓친 알림을 메우는 정도로만 다시 읽는다
+const SETTINGS_EVERY: Duration = Duration::from_secs(10 * 60);
+/// 소리가 나지 않을 때 이어폰은 몇 초 뒤에 답하기도 한다(최대 9초까지 봤다)
+const REPLY_WAIT: Duration = Duration::from_secs(12);
+const TRIES: u8 = 2;
 
 #[derive(Debug)]
 pub enum Event {
     Reply(Reply),
     /// 이어폰이 배터리 질문에 답하지 않음
     Silent,
+    /// 이 설정을 바꾸지 못함
+    Refused(u8),
     /// 동글이 빠졌거나 열 수 없음. 스레드는 끝난다.
     Gone,
 }
 
-/// `report`가 `false`를 돌려주면 끝낸다.
-pub fn spawn(hid_path: String, report: impl Fn(Event) -> bool + Send + 'static) {
-    std::thread::spawn(move || {
-        let _ = run(&hid_path, &report);
-        report(Event::Gone);
-    });
+/// 이어폰에 보낼 요청. 하나가 끝나야 다음 것을 보낸다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Job {
+    event: u8,
+    /// 있으면 이 값으로 바꾸고, 없으면 읽는다
+    value: Option<Vec<u8>>,
 }
 
-fn run(hid_path: &str, report: &dyn Fn(Event) -> bool) -> Result<()> {
+struct Waiting {
+    job: Job,
+    transaction: u16,
+    until: Instant,
+    tries: u8,
+}
+
+/// `report`가 `false`를 돌려주면 끝낸다. 돌려받은 통로로 바꿀 설정을 보낸다.
+pub fn spawn(hid_path: String, report: impl Fn(Event) -> bool + Send + 'static) -> Sender<Values> {
+    let (sender, changes) = channel();
+    std::thread::spawn(move || {
+        let _ = run(&hid_path, &changes, &report);
+        report(Event::Gone);
+    });
+    sender
+}
+
+fn run(hid_path: &str, changes: &Receiver<Values>, report: &dyn Fn(Event) -> bool) -> Result<()> {
     let mut port = Port::open(hid_path)?;
-    // 낮은 번호는 이어폰 알림과 INZONE Hub가 쓴다
-    let mut transaction = 0x4000_u16;
-    let mut link = None;
-    let mut color_known = false;
-    let mut tries = 0;
+    let mut transactions = Transactions(0x4000);
+    let mut linked = None;
+    let mut jobs: VecDeque<Job> = VecDeque::new();
+    let mut waiting: Option<Waiting> = None;
     let mut link_due = Instant::now();
-    let mut battery_due = link_due + Duration::from_millis(300);
+    let mut battery_due = link_due;
+    let mut settings_due = link_due;
     loop {
         let now = Instant::now();
         if now >= link_due {
-            transaction = transaction.wrapping_add(1).max(0x4000);
-            port.write(&protocol::link_get(transaction))?;
+            port.write(&protocol::link_get(transactions.next()))?;
             link_due = now + LINK_EVERY;
         }
-        if now >= battery_due {
-            // 꺼진 것을 알고 있으면 묻지 않는다. 무선이라 한 번은 놓칠 수 있어 두 번까지 묻는다.
-            if link == Some(false) || tries == 2 {
-                if !report(Event::Silent) {
-                    return Ok(());
-                }
-                tries = 0;
+        for (event, value) in changes.try_iter().flatten() {
+            // 아직 보내지 않은 옛 값은 버린다
+            jobs.retain(|j| j.event != event || j.value.is_none());
+            jobs.push_back(Job {
+                event,
+                value: Some(value),
+            });
+        }
+        if linked.is_some() {
+            if now >= battery_due {
+                ask(&mut jobs, [BATTERY]);
                 battery_due = now + BATTERY_EVERY;
-            } else {
-                transaction = transaction.wrapping_add(1).max(0x4000);
-                port.write(&protocol::battery_get(transaction))?;
-                if !color_known {
-                    transaction = transaction.wrapping_add(1).max(0x4000);
-                    port.write(&protocol::model_get(transaction))?;
-                }
-                tries += 1;
-                battery_due = now + REPLY_WAIT;
+            }
+            if now >= settings_due {
+                ask(&mut jobs, PARTS);
+                ask(
+                    &mut jobs,
+                    [TOUCH, CALL_SWITCH, DESTINATION, FIRMWARE, MODEL],
+                );
+                settings_due = now + SETTINGS_EVERY;
             }
         }
-        let wait = link_due
-            .min(battery_due)
-            .saturating_duration_since(Instant::now());
-        let Some(reply) = port.read(wait)?.and_then(|r| protocol::parse(&r)) else {
+        if let Some(late) = waiting.take_if(|w| now >= w.until) {
+            if late.tries < TRIES {
+                waiting = send(&mut port, late.job, late.tries + 1, &mut transactions)?;
+            } else if !given_up(&late.job, report) {
+                return Ok(());
+            }
+        }
+        while waiting.is_none()
+            && let Some(job) = jobs.pop_front()
+        {
+            waiting = send(&mut port, job.clone(), 1, &mut transactions)?;
+            if waiting.is_none() && !given_up(&job, report) {
+                return Ok(());
+            }
+        }
+        let next = waiting.as_ref().map_or(link_due, |w| w.until.min(link_due));
+        let Some(received) = port.read(next.saturating_duration_since(Instant::now()))? else {
             continue;
         };
-        match reply {
-            Reply::Battery(_) => {
-                tries = 0;
-                battery_due = Instant::now() + BATTERY_EVERY;
+        let Some(packet) = protocol::parse(&received) else {
+            continue;
+        };
+        // 읽기는 늦게 온 답이나 알림이어도 되지만, 바꾸기는 바로 그 요청의 답이어야 한다
+        let answered = waiting.take_if(|w| {
+            packet.is_buds()
+                && packet.event == w.job.event
+                && (w.job.value.is_none() || packet.transaction == w.transaction)
+        });
+        if let Some(done) = answered.filter(|w| w.job.value.is_some()) {
+            // 정말 바뀌었는지 다시 읽는다
+            jobs.push_front(Job {
+                event: done.job.event,
+                value: None,
+            });
+        }
+        let Some(reply) = packet.reply() else {
+            continue;
+        };
+        if let Reply::Link(link) = &reply {
+            // 한쪽만 바뀌어도 배터리와 일련번호를 새로 읽는다
+            if !link.any() {
+                linked = None;
+                jobs.clear();
+                waiting = None;
+            } else if linked.replace(*link) != Some(*link) {
+                battery_due = Instant::now();
+                settings_due = battery_due;
             }
-            Reply::Link(now) => {
-                if link
-                    .replace(now.any())
-                    .is_some_and(|before| before != now.any())
-                {
-                    tries = 0;
-                    battery_due = Instant::now();
-                }
-            }
-            Reply::Color(_) => color_known = true,
         }
         if !report(Event::Reply(reply)) {
             return Ok(());
         }
+    }
+}
+
+/// 낮은 번호는 이어폰 알림과 INZONE Hub가 쓴다.
+struct Transactions(u16);
+
+impl Transactions {
+    fn next(&mut self) -> u16 {
+        self.0 = self.0.wrapping_add(1).max(0x4000);
+        self.0
+    }
+}
+
+fn ask<const N: usize>(jobs: &mut VecDeque<Job>, events: [u8; N]) {
+    for event in events {
+        let job = Job { event, value: None };
+        if !jobs.contains(&job) {
+            jobs.push_back(job);
+        }
+    }
+}
+
+/// 바꾸면 안 되는 값이면 보내지 않고 `None`
+fn send(
+    port: &mut Port,
+    job: Job,
+    tries: u8,
+    transactions: &mut Transactions,
+) -> Result<Option<Waiting>> {
+    let transaction = transactions.next();
+    let request = match &job.value {
+        Some(value) => protocol::set(job.event, value, transaction),
+        None => Some(protocol::get(job.event, transaction)),
+    };
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    port.write(&request)?;
+    Ok(Some(Waiting {
+        job,
+        transaction,
+        until: Instant::now() + REPLY_WAIT,
+        tries,
+    }))
+}
+
+fn given_up(job: &Job, report: &dyn Fn(Event) -> bool) -> bool {
+    match job {
+        Job { value: Some(_), .. } => report(Event::Refused(job.event)),
+        Job { event: BATTERY, .. } => report(Event::Silent),
+        _ => true,
     }
 }
 

@@ -1,35 +1,94 @@
-//! 배터리 창
+//! 배터리 창: 버즈 카드를 좌우로 놓고, 누른 버즈의 설정과 정보를 아래에 연다.
 
-use crate::app::{Battery, Cell, Message, Row};
-use gpui_kit::base::input::{Input, InputEvent, InputState};
+mod icons;
+mod menu;
+mod panel;
+mod parts;
+mod sync;
+
+use crate::app::{Battery, Cell, Color, Message, Row};
 use gpui_kit::*;
+pub use icons::Icons;
+use panel::{Level, Renaming};
+pub use parts::app_icon;
+use parts::{Look, Palette, icon_button, tile, tip};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use windows::Win32::Foundation::HWND;
+use std::sync::Arc;
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos,
+    SystemParametersInfoW,
 };
+use windows_core::BOOL;
 
-const WIDTH: f32 = 330.;
-const ROW: f32 = 112.;
-const PADDING: f32 = 14.;
-const GAP: f32 = 25.;
+const PAD: f32 = 16.;
+const GAP: f32 = 12.;
+const TITLE: f32 = 52.;
+const CARD_WIDTH: f32 = 292.;
+const CARD_HEIGHT: f32 = 284.;
+/// 탭을 바꿔도 창이 들썩이지 않게 모든 탭이 같은 높이를 쓴다
+const PANEL_HEIGHT: f32 = 352.;
+/// 버즈를 막 열었을 때 자리만 보여 주는 시간
+const OPENING: Duration = Duration::from_millis(160);
+/// 한 줄에 놓는 카드 수. 넘으면 다음 줄로 간다.
+const IN_LINE: usize = 4;
 
 pub struct View {
     battery: Entity<Battery>,
-    rows: usize,
+    size: Size<Pixels>,
+    page: Page,
+    /// 마지막으로 본 탭. 다른 버즈를 열어도 그대로 둔다.
+    tab: Tab,
+    /// 터치 탭에서 보고 있는 쪽
+    side: u8,
+    /// 동기화에서 뺀 버즈. 화면을 새로 열면 비워 모두 고른 상태로 시작한다.
+    skipped: BTreeSet<String>,
+    /// 마우스를 올린 카드
+    hovered: Option<String>,
+    /// 있는 동안 새로 연 화면에 자리만 보여 준다
+    opening: Option<Task<()>>,
+    /// 넓게 펼치기 전 창 자리. 접으면 돌아간다.
+    home: Option<Point<Pixels>>,
+    /// 마지막으로 프로그램이 옮겨 놓은 자리. 다르면 사람이 끌어 옮긴 것이다.
+    placed: Point<Pixels>,
+    levels: Vec<Level>,
+    /// 기능을 고르는 중인 터치 동작(쪽, 두드리는 방법)
+    choosing: Option<(u8, u8)>,
     renaming: Option<Renaming>,
+    menu: Option<menu::Menu>,
+    /// 색 번호와 선 색별 버즈 그림
+    pictures: BTreeMap<(u8, u32), Arc<Image>>,
+    font: SharedString,
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
-/// 이름을 고치는 중인 줄
-struct Renaming {
-    usb_id: String,
-    input: Entity<InputState>,
-    _subscription: Subscription,
+type OnMouseDown = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
+#[derive(Clone, PartialEq)]
+enum Page {
+    Home,
+    Device(String, Tab),
+    /// 기준으로 고른 버즈
+    Sync(String),
+    Options,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Sound,
+    Noise,
+    Touch,
+    Power,
+    Buds,
+    Facts,
 }
 
 pub fn open(
@@ -37,15 +96,12 @@ pub fn open(
     state: &Battery,
     cx: &mut Context<Battery>,
 ) -> Task<Result<WindowHandle<View>>> {
-    let rows = state.rows.len();
+    cx.set_reduce_motion(!animates());
     let on_top = state.saved.on_top;
-    let size = window_size(rows, max_height(cx));
+    let size = page_size(&Page::Home, state, max_size(cx));
+    let bounds = place(state.saved.position, size, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(place(
-            state.saved.position,
-            size,
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: false,
@@ -54,10 +110,27 @@ pub fn open(
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
-        round_corners(window);
+        frame(window);
         set_on_top(window, on_top);
-        cx.new(|cx| View::new(battery, rows, window, cx))
+        // 창을 만들 때 테두리만큼 어긋난 자리를 저장한 자리로 맞춘다
+        fit(window, size, bounds.origin, cx);
+        cx.new(|cx| View::new(battery, size, window, cx))
     })
+}
+
+/// Windows 접근성 설정의 "애니메이션 효과"가 켜져 있는지
+fn animates() -> bool {
+    let mut on = BOOL(1);
+    // SAFETY: 켜짐 여부를 `on` 하나에 받아 쓰기만 한다.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
 }
 
 /// 저장한 자리가 지금 있는 모니터 안이면 그 자리, 아니면 주 모니터 오른쪽 아래
@@ -85,20 +158,68 @@ fn place(saved: Option<(f32, f32)>, size: Size<Pixels>, cx: &App) -> Bounds<Pixe
     )
 }
 
-/// 동글이 아주 많으면 화면 높이에서 멈추고 나머지는 스크롤로 본다.
-fn max_height(cx: &App) -> Pixels {
-    cx.primary_display()
-        .map_or(px(600.), |d| d.visible_bounds().size.height - px(32.))
+/// 동글이 아주 많으면 화면 크기에서 멈추고 나머지는 스크롤로 본다.
+fn max_size(cx: &App) -> Size<Pixels> {
+    cx.primary_display().map_or(size(px(800.), px(600.)), |d| {
+        d.visible_bounds().size - size(px(32.), px(32.))
+    })
 }
 
-fn window_size(rows: usize, max_height: Pixels) -> Size<Pixels> {
-    let rows = rows as f32;
-    let height = if rows == 0. {
-        72.
+fn page_size(page: &Page, battery: &Battery, most: Size<Pixels>) -> Size<Pixels> {
+    if let Page::Sync(source) = page {
+        let plan = battery.plan(source);
+        return size(px(sync::width(&plan)), px(sync::height(&plan))).min(&most);
+    }
+    let cards = battery.cards();
+    let across = cards.clamp(2, IN_LINE) as f32;
+    let down = cards.div_ceil(IN_LINE) as f32;
+    let cards = if cards == 0 {
+        56.
     } else {
-        rows * ROW + (rows - 1.) * GAP + PADDING * 2.
+        down * (CARD_HEIGHT + GAP) - GAP
     };
-    size(px(WIDTH), px(height).min(max_height))
+    let below = match page {
+        Page::Device(..) => GAP + PANEL_HEIGHT,
+        Page::Options => GAP + panel::OPTIONS_HEIGHT,
+        _ => 0.,
+    };
+    let width = across * (CARD_WIDTH + GAP) - GAP + PAD * 2.;
+    size(px(width + 2.), px(TITLE + PAD + cards + below + PAD + 2.)).min(&most)
+}
+
+/// 크기를 바꾸고, 화면 밖으로 넘치면 안쪽으로 옮긴다. 놓은 자리를 돌려준다.
+fn fit(window: &mut Window, to: Size<Pixels>, wish: Point<Pixels>, cx: &App) -> Point<Pixels> {
+    window.resize(to);
+    let area = window
+        .display(cx)
+        .or_else(|| cx.primary_display())
+        .map_or(Bounds::default(), |d| d.visible_bounds());
+    let low = area.bottom_right();
+    let x = wish.x.min(low.x - to.width).max(area.left());
+    let y = wish.y.min(low.y - to.height).max(area.top());
+    let Some(hwnd) = hwnd(window) else {
+        return wish;
+    };
+    // 보이지 않는 테두리만큼 어긋나지 않게, 지금 자리에서 얼마나 옮길지로 셈한다
+    let now = window.bounds().origin;
+    let scale = window.scale_factor();
+    let real = |by: Pixels| (f32::from(by) * scale).round() as i32;
+    let mut frame = RECT::default();
+    // SAFETY: 살아 있는 창의 자리를 읽고 옮기기만 한다.
+    unsafe {
+        if GetWindowRect(hwnd, &mut frame).is_ok() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                frame.left + real(x - now.x),
+                frame.top + real(y - now.y),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    point(x, y)
 }
 
 fn hwnd(window: &Window) -> Option<HWND> {
@@ -108,18 +229,34 @@ fn hwnd(window: &Window) -> Option<HWND> {
     }
 }
 
-fn round_corners(window: &Window) {
+fn palette(window: &Window) -> &'static Palette {
+    match window.appearance() {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => &parts::LIGHT,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => &parts::DARK,
+    }
+}
+
+/// 둥근 모서리와 테두리를 Windows에 맡긴다. 직접 둥글게 그리면 모서리 밖으로 흰 바탕이 비친다.
+fn frame(window: &Window) {
     let Some(hwnd) = hwnd(window) else { return };
+    let [_, red, green, blue] = palette(window).line.to_be_bytes();
+    let line = u32::from_be_bytes([0, blue, green, red]);
     let round = DWMWCP_ROUND;
     // SAFETY: 살아 있는 창의 핸들이고 값의 주소와 크기가 맞는다. Windows 10에서는 오류만 돌아온다.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
+    unsafe {
+        let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&raw const round).cast(),
             size_of_val(&round) as u32,
-        )
-    };
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const line).cast(),
+            size_of_val(&line) as u32,
+        );
+    }
 }
 
 pub fn set_on_top(window: &Window, on: bool) {
@@ -139,249 +276,685 @@ pub fn set_on_top(window: &Window, on: bool) {
     };
 }
 
-struct Palette {
-    back: u32,
-    line: u32,
-    track: u32,
-    text: u32,
-    muted: u32,
-    old: u32,
-    good: u32,
-    low: u32,
-    empty: u32,
-    charging: u32,
-}
-
-const LIGHT: Palette = Palette {
-    back: 0xFFFFFF,
-    line: 0xE3E6EA,
-    track: 0xE3E6EA,
-    text: 0x1B1D21,
-    muted: 0x5B626D,
-    old: 0xA3A9B2,
-    good: 0x1E9E5A,
-    low: 0xC77700,
-    empty: 0xD03030,
-    charging: 0x1F6FD6,
-};
-
-const DARK: Palette = Palette {
-    back: 0x1D1F23,
-    line: 0x34373E,
-    track: 0x3A3E46,
-    text: 0xF1F2F4,
-    muted: 0xA9AFB9,
-    old: 0x6B717B,
-    good: 0x4CC985,
-    low: 0xF5B041,
-    empty: 0xFF6B63,
-    charging: 0x5AA9FF,
-};
-
 impl View {
     fn new(
         battery: Entity<Battery>,
-        rows: usize,
+        size: Size<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
             cx.observe_in(&battery, window, |this, battery, window, cx| {
-                let rows = battery.read(cx).rows.len();
-                if rows != this.rows {
-                    this.rows = rows;
-                    window.resize(window_size(rows, max_height(cx)));
+                // 보고 있던 동글이 빠졌으면 처음 화면으로
+                if let Page::Device(id, _) | Page::Sync(id) = &this.page
+                    && !battery.read(cx).rows.iter().any(|r| r.usb_id == *id)
+                {
+                    return this.go(Page::Home, window, cx);
                 }
+                if let Page::Device(id, _) = this.page.clone() {
+                    this.follow_levels(&id, window, cx);
+                }
+                this.fit(window, cx);
                 cx.notify();
             }),
-            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() && this.menu.take().is_some() {
+                    cx.notify();
+                }
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                frame(window);
+                cx.notify();
+            }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let origin = window.bounds().origin;
+                if this.home.is_some() {
+                    // 펼치느라 밀려난 자리는 기억하지 않는다
+                    let off = origin - this.placed;
+                    if off.x.abs() <= px(1.) && off.y.abs() <= px(1.) {
+                        return;
+                    }
+                    this.home = Some(origin);
+                    this.placed = origin;
+                }
                 this.battery.update(cx, |battery, _| battery.moved(origin));
             }),
         ];
+        let fonts = cx.text_system().all_font_names();
+        let nice = fonts.iter().any(|name| name == "Pretendard");
         Self {
             battery,
-            rows,
+            size,
+            page: Page::Home,
+            tab: Tab::Sound,
+            side: 0,
+            skipped: BTreeSet::new(),
+            hovered: None,
+            opening: None,
+            home: None,
+            placed: Point::default(),
+            levels: Vec::new(),
+            choosing: None,
             renaming: None,
+            menu: None,
+            pictures: BTreeMap::new(),
+            font: if nice { "Pretendard" } else { "Malgun Gothic" }.into(),
+            focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
 
-    fn start_renaming(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(row.name.clone()));
-        input.update(cx, |input, cx| input.focus(window, cx));
-        let subscription = cx.subscribe(&input, |this, _, event, cx| match event {
-            InputEvent::PressEnter { .. } | InputEvent::Blur => this.finish_renaming(cx),
-            _ => {}
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_renaming(cx);
+        self.choosing = None;
+        self.menu = None;
+        let known = match (&self.page, &page) {
+            (Page::Device(old, _), Page::Device(new, _)) => old == new,
+            (Page::Sync(_), Page::Sync(_)) => true,
+            (_, Page::Home | Page::Options) => true,
+            _ => false,
+        };
+        self.opening = (!known).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(OPENING).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.opening = None;
+                    cx.notify();
+                });
+            })
         });
-        window.activate_window();
-        self.renaming = Some(Renaming {
-            usb_id: row.usb_id.clone(),
-            input,
-            _subscription: subscription,
-        });
+        if !matches!(self.page, Page::Sync(_)) {
+            self.skipped.clear();
+        }
+        if let Page::Device(_, tab) = &page {
+            self.tab = *tab;
+        }
+        match &page {
+            Page::Device(id, _) => {
+                let same = matches!(&self.page, Page::Device(old, _) if old == id);
+                if !same {
+                    self.prepare_levels(&id.clone(), window, cx);
+                }
+            }
+            _ => self.levels.clear(),
+        }
+        // 클릭한 뒤 Esc가 이 창에 오도록
+        self.focus.focus(window, cx);
+        self.page = page;
+        self.fit(window, cx);
         cx.notify();
     }
 
-    fn finish_renaming(&mut self, cx: &mut Context<Self>) {
-        if let Some(Renaming { usb_id, input, .. }) = self.renaming.take() {
-            let name = input.read(cx).value();
-            self.battery
-                .update(cx, |battery, cx| battery.rename(&usb_id, &name, cx));
-            cx.notify();
-        }
-    }
-
-    fn draw_name(&self, row: &Row, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = SharedString::from(format!("name {}", row.usb_id));
-        // occlude: 이 자리는 창 끌기 대신 클릭을 받는다
-        let name = div().id(id).occlude().flex_none().text_size(px(14.));
-        if let Some(renaming) = self.renaming.as_ref().filter(|r| r.usb_id == row.usb_id) {
-            return name
-                .w(px(120.))
-                .px(px(4.))
-                .border_1()
-                .border_color(rgb(colors.charging))
-                .rounded(px(4.))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.renaming = None;
-                        cx.notify();
-                    }
-                }))
-                .child(Input::new(&renaming.input));
-        }
-        let target = row.clone();
-        name.max_w(px(120.))
-            .truncate()
-            .cursor_pointer()
-            .font_weight(FontWeight::BOLD)
-            .hover(|name| name.underline())
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.start_renaming(&target, window, cx)),
-            )
-            .child(row.name.clone())
-    }
-
-    fn draw_row(&self, row: &Row, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut head = div().h(px(22.)).flex().items_center().gap(px(6.));
-        if let Some((_, swatch)) = row.color {
-            let dot = div().size(px(11.)).flex_none().rounded_full().border_1();
-            head = head.child(dot.border_color(rgb(colors.old)).bg(rgb(swatch)));
-        }
-        head = head.child(self.draw_name(row, colors, cx));
-        if let Some((color, _)) = row.color {
-            head = head.child(div().flex_none().child(color));
-        }
-        let case = match (row.case.percent, row.case.charging) {
-            (Some(percent), true) => format!("케이스 {percent}% 충전 중"),
-            (Some(percent), false) => format!("케이스 {percent}%"),
-            (None, _) => "케이스 –".into(),
+    /// 내용에 맞는 크기가 달라졌으면 창을 맞춘다.
+    fn fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = page_size(&self.page, self.battery.read(cx), max_size(cx));
+        let origin = window.bounds().origin;
+        let wish = if self.page == Page::Home {
+            self.home.take().unwrap_or(origin)
+        } else {
+            *self.home.get_or_insert(origin)
         };
-        let case_color = if row.case.live {
-            colors.text
+        if wanted != self.size {
+            self.size = wanted;
+            self.placed = fit(window, wanted, wish, cx);
+        }
+    }
+
+    /// 오른쪽 클릭하면 메뉴를 연다. `usb_id`가 있으면 그 버즈의 메뉴다.
+    fn right_click(&self, usb_id: Option<&str>, cx: &mut Context<Self>) -> OnMouseDown {
+        let usb_id = usb_id.map(str::to_owned);
+        Box::new(
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_menu(event.position, usb_id.clone(), window, cx);
+            }),
+        )
+    }
+
+    fn draw_title(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let rows = &self.battery.read(cx).rows;
+        // 지금 쓰고 있는 버즈를 기준으로 먼저 고른다
+        let first = rows.iter().find(|r| r.linked).or(rows.first());
+        let source = first.filter(|_| rows.len() > 1).map(|r| r.usb_id.clone());
+        let syncing = matches!(self.page, Page::Sync(_));
+        let look = |on: bool| if on { Look::Primary } else { Look::Ghost };
+        let mut title = div()
+            .h(px(TITLE))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(PAD + 4.))
+            .pr(px(PAD))
+            .border_b_1()
+            .border_color(rgb(colors.line))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if syncing {
+                        "설정 동기화"
+                    } else {
+                        "INZONE Buds"
+                    }),
+            );
+        if let Some(source) = source.filter(|_| !syncing) {
+            title = title.child(
+                icon_button("sync", "refresh-cw", "설정 동기화", Look::Ghost, colors).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.go(Page::Sync(source.clone()), window, cx);
+                    }),
+                ),
+            );
+        }
+        if !syncing {
+            let open = self.page == Page::Options;
+            let to = if open { Page::Home } else { Page::Options };
+            title = title.child(
+                icon_button("options", "settings-2", "옵션", look(open), colors).on_click(
+                    cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)),
+                ),
+            );
+        }
+        let messages = self.battery.read(cx).messages().clone();
+        title.child(
+            icon_button("hide", "minus", "창 숨기기", Look::Ghost, colors).on_click(
+                move |_, _, _| {
+                    let _ = messages.try_send(Message::Toggle);
+                },
+            ),
+        )
+    }
+
+    fn draw_card(&mut self, row: &Row, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = matches!(&self.page, Page::Device(id, _) if *id == row.usb_id);
+        let picture = self
+            .pictures
+            .entry((row.color.id, colors.text))
+            .or_insert_with(|| parts::buds(row.color, colors.text))
+            .clone();
+        let to = if open {
+            Page::Home
+        } else {
+            Page::Device(row.usb_id.clone(), self.tab)
+        };
+        let case = row.case.percent.map(|percent| {
+            let charging = if row.case.charging {
+                ", 충전 중"
+            } else {
+                ""
+            };
+            let text = format!("케이스 {percent}%{charging}");
+            let picture = if row.case.charging {
+                icons::icon("battery-charging", 18., colors.charging)
+            } else {
+                icons::icon("case", 18., colors.muted)
+            };
+            div()
+                .id("case")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .tooltip(tip(text, colors))
+                .child(picture)
+                .child(format!("{percent}%"))
+        });
+        let color = if row.linked {
+            colors.accent
         } else {
             colors.muted
         };
-        let status = div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(rgb(colors.muted));
-        div()
+        let status = match icons::of_status(&row.status) {
+            "loader" => parts::spinner(18., color, cx),
+            picture => icons::icon(picture, 18., color),
+        };
+        let muted = || {
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(colors.muted))
+                .whitespace_nowrap()
+        };
+        let raised = colors.inset;
+        let id = row.usb_id.clone();
+        let lifted = open || self.hovered.as_ref() == Some(&id);
+        let mut card = parts::panel(colors)
             .id(SharedString::from(row.usb_id.clone()))
-            .h(px(ROW))
-            .flex_none()
+            .occlude()
+            .w(px(CARD_WIDTH))
+            .h(px(CARD_HEIGHT))
+            .flex_grow(1.)
+            .p(px(18.))
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(
-                head.child(status.child(row.status.clone()))
-                    .child(div().flex_none().text_color(rgb(case_color)).child(case)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(18.))
-                    .children(row.buds.iter().map(|c| draw_bud(c, colors))),
-            )
+            .cursor_pointer()
+            .hover(move |card| card.bg(rgb(raised)))
+            .on_mouse_down(MouseButton::Right, self.right_click(Some(&row.usb_id), cx))
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if *over {
+                    this.hovered = Some(id.clone());
+                } else if this.hovered.as_ref() == Some(&id) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)));
+        if open {
+            card = card
+                .border_color(rgba((colors.accent << 8) | 0x80))
+                .bg(rgb(colors.inset));
+        }
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .line_height(px(24.))
+                .child(tile(status, colors).size(px(38.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(17.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(row.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .line_height(px(18.))
+                                .child(
+                                    muted()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(color))
+                                        .child(row.status.clone()),
+                                )
+                                .child(muted().flex_none().children(case)),
+                        ),
+                ),
+        )
+        .child(
+            div().flex_1().flex().items_center().justify_center().child(
+                img(picture)
+                    .opacity(if row.linked || row.color.id == Color::UNKNOWN {
+                        1.
+                    } else {
+                        0.75
+                    })
+                    .with_spring(
+                        "lift",
+                        SpringAnimation::new(parts::SNAP).to(lifted),
+                        |buds, up| {
+                            let grown = up.interpolate_clamped(1., 1.08);
+                            buds.w(px(170. * grown)).h(px(109. * grown))
+                        },
+                    ),
+            ),
+        )
+        .child(
+            div().flex().gap(px(20.)).children(
+                row.buds
+                    .iter()
+                    .map(|c| draw_bud(c, row.waiting, colors, cx)),
+            ),
+        )
     }
 }
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = match window.appearance() {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => &LIGHT,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => &DARK,
-        };
+        let colors = palette(window);
         let battery = self.battery.read(cx);
-        let messages = battery.messages().clone();
         let rows = battery.rows.clone();
-        let mut page = div()
+        let page = self.page.clone();
+        // 열어 본 버즈, 없으면 지금 쓰는 버즈의 색을 따른다
+        let shown = match &page {
+            Page::Device(id, _) | Page::Sync(id) => rows.iter().find(|r| r.usb_id == *id),
+            _ => rows.iter().find(|r| r.linked).or(rows.first()),
+        };
+        let base = colors;
+        let colors = &base.tinted(shown.map(|r| r.color));
+        let menu = self.menu.as_ref().map(|menu| {
+            let row = rows.iter().find(|r| menu.is_for(&r.usb_id));
+            row.map_or(*colors, |r| base.tinted(Some(r.color)))
+        });
+        let menu = menu.and_then(|colors| self.draw_menu(&colors, window, cx));
+        let notice = self.names_untold(cx).then(|| {
+            let names = self.battery.read(cx).names_to_sync();
+            draw_notice(names, base, colors, cx)
+        });
+        div()
             .id("battery")
+            .relative()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.names_untold(cx) {
+                    if event.keystroke.key == "enter" {
+                        this.battery
+                            .update(cx, |battery, cx| battery.sync_names(cx));
+                    }
+                    return;
+                }
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                // 이름을 고치는 중이면 그것만 그만둔다
+                if this.menu.take().is_some() || this.renaming.take().is_some() {
+                    cx.notify();
+                } else {
+                    this.go(Page::Home, window, cx);
+                }
+            }))
             .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .px(px(18.))
-            .py(px(PADDING))
             .bg(rgb(colors.back))
             .text_color(rgb(colors.text))
-            .text_size(px(12.))
-            .font_family("Malgun Gothic")
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                let _ = messages.try_send(Message::WindowMenu);
-            });
-        if rows.is_empty() {
-            page = page.child("INZONE Buds USB 동글을 꽂으면 여기에 배터리가 표시됩니다.");
-        }
-        for (i, row) in rows.iter().enumerate() {
-            if i > 0 {
-                let line = div().h(px(1.)).flex_none().my(px((GAP - 1.) / 2.));
-                page = page.child(line.bg(rgb(colors.line)));
-            }
-            page = page.child(self.draw_row(row, colors, cx));
-        }
-        page
+            .text_size(px(14.))
+            .font_family(self.font.clone())
+            .child(self.draw_page(&page, &rows, base, colors, cx))
+            .children(menu)
+            .children(notice)
     }
 }
 
-fn draw_bud(cell: &Cell, colors: &Palette) -> Div {
-    let percent = cell.percent.map_or("–".into(), |p| format!("{p}%"));
-    let number = if cell.live { colors.text } else { colors.muted };
+impl View {
+    /// 이름이 Windows와 동기화된다는 안내를 아직 확인하지 않았는지
+    fn names_untold(&self, cx: &App) -> bool {
+        let battery = self.battery.read(cx);
+        battery.scanned && !battery.rows.is_empty() && !battery.saved.names_told
+    }
+
+    fn draw_page(
+        &mut self,
+        page: &Page,
+        rows: &[Row],
+        base: &Palette,
+        colors: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let drawn = div()
+            .id("page")
+            .size_full()
+            .flex()
+            .flex_col()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Right, self.right_click(None, cx))
+            .child(self.draw_title(colors, cx));
+        let mut body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .p(px(PAD));
+        if let Page::Sync(source) = page {
+            let plan = self.battery.read(cx).plan(source);
+            let sync = self.draw_sync(source, &plan, colors, cx).relative();
+            return drawn.child(body.child(parts::enter("sync in", sync)));
+        }
+        let (scanned, places) = {
+            let battery = self.battery.read(cx);
+            (battery.scanned, battery.cards())
+        };
+        // 화면보다 버즈가 많을 때만 카드끼리 스크롤된다
+        let mut cards = div()
+            .id("cards")
+            .min_h(px(if places == 0 { 0. } else { 180. }))
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap(px(GAP));
+        if !scanned {
+            for place in 0..places {
+                cards = cards.child(empty_card(place, colors, cx));
+            }
+        } else if rows.is_empty() {
+            let text = "INZONE Buds USB 동글을 꽂으면 여기에 배터리가 표시됩니다.";
+            cards = cards.child(div().h(px(56.)).px(px(4.)).child(text));
+        }
+        for row in rows {
+            cards = cards.child(self.draw_card(row, &base.tinted(Some(row.color)), cx));
+        }
+        body = body.child(cards);
+        match page {
+            Page::Device(id, tab) => {
+                if let Some(row) = rows.iter().find(|r| r.usb_id == *id) {
+                    let panel = self.draw_device(row, *tab, colors, cx);
+                    let panel = panel.relative().h(px(PANEL_HEIGHT)).min_h(px(240.));
+                    let key = SharedString::from(format!("panel {id}"));
+                    body = body.child(parts::enter(key, panel));
+                }
+            }
+            Page::Options => {
+                let options = self.draw_options(colors, cx).relative().flex_none();
+                body = body.child(parts::enter("options in", options));
+            }
+            Page::Home | Page::Sync(_) => {}
+        }
+        drawn.child(body)
+    }
+}
+
+/// 처음 켰을 때 한 번 나오는 안내. 확인하기 전에는 뒤의 화면을 누를 수 없다.
+fn draw_notice(
+    names: Vec<(Color, String, Option<String>)>,
+    base: &Palette,
+    colors: &Palette,
+    cx: &mut Context<View>,
+) -> Div {
+    let names = names.into_iter().map(|(color, name, was)| {
+        let colors = base.tinted(Some(color));
+        let was = was.map(|before| {
+            let was = div().text_size(px(13.)).text_color(rgb(colors.muted));
+            was.truncate().child(format!("지금 Windows 이름: {before}"))
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(parts::tile(
+                icons::icon("headphones", 18., colors.accent),
+                &colors,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .line_height(px(20.))
+                    .child(div().truncate().child(name))
+                    .children(was),
+            )
+    });
+    let confirm = cx.listener(|this, _: &ClickEvent, _, cx| {
+        this.battery
+            .update(cx, |battery, cx| battery.sync_names(cx));
+    });
+    let card = parts::panel(colors)
+        .relative()
+        .w_full()
+        .max_w(px(400.))
+        .p(px(18.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("기본 이름과 Windows 이름이 동기화됩니다"),
+        )
+        .child(
+            div()
+                .line_height(px(21.))
+                .text_color(rgb(colors.muted))
+                .child(div().child("확인을 누르면 Windows 소리 장치 이름이 이렇게 됩니다."))
+                .child(div().child("나중에 여기서 이름을 바꿔도 같이 바뀝니다.")),
+        )
+        .child(
+            div()
+                .id("notice names")
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(names),
+        )
+        .child(div().flex().justify_end().child(
+            parts::button("notice ok", "확인", parts::Look::Primary, colors).on_click(confirm),
+        ));
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(PAD))
+        .bg(rgba(0x0000_0099))
+        .child(parts::enter("notice in", card))
+}
+
+/// 동글을 처음 찾는 동안 카드가 놓일 자리
+fn empty_card(place: usize, colors: &Palette, cx: &App) -> Div {
+    let bone = |name: &'static str, width: f32, height: f32| {
+        parts::bone((name, place), px(width), height, colors)
+    };
+    let side = |name: &'static str, bar: &'static str| {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(bone(name, 72., 24.))
+            .child(parts::bone((bar, place), relative(1.), 6., colors))
+            .child(div().h(px(18.)))
+    };
+    parts::panel(colors)
+        .w(px(CARD_WIDTH))
+        .h(px(CARD_HEIGHT))
+        .flex_grow(1.)
+        .p(px(18.))
+        .flex()
+        .flex_col()
+        .child(div().text_color(rgb(colors.muted)).child(parts::busy(
+            "버즈를 찾는 중",
+            18.,
+            colors.muted,
+            cx,
+        )))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(18.))
+                .child(bone("left bud", 62., 84.))
+                .child(bone("right bud", 62., 84.)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(20.))
+                .child(side("left", "left bar"))
+                .child(side("right", "right bar")),
+        )
+}
+
+fn draw_bud(cell: &Cell, waiting: bool, colors: &Palette, cx: &App) -> Div {
+    // 첫 대답 전이면 전에 알던 값을 흐리게 두고 확인 중임을 알린다
+    let waiting = waiting && !cell.live;
+    let percent = match cell.percent {
+        Some(percent) if cell.estimated => format!("약 {percent}%"),
+        Some(percent) => format!("{percent}%"),
+        None => "–".into(),
+    };
     let bar = match cell.percent.unwrap_or(0) {
-        _ if !cell.live => colors.old,
+        _ if !cell.live => colors.edge,
         _ if cell.charging => colors.charging,
         0..=15 => colors.empty,
         16..=30 => colors.low,
-        _ => colors.good,
+        _ => colors.accent,
     };
-    let filled = relative(f32::from(cell.percent.unwrap_or(0)) / 100.);
-    let muted = || div().text_color(rgb(colors.muted)).whitespace_nowrap();
-    let number = div()
-        .text_size(px(24.))
-        .text_color(rgb(number))
-        .child(percent);
-    let track = div()
-        .mt(px(3.))
-        .h(px(5.))
-        .rounded_full()
-        .bg(rgb(colors.track));
+    let filled = f32::from(cell.percent.unwrap_or(0)) / 100.;
+    let muted = || {
+        div()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(rgb(colors.muted))
+            .whitespace_nowrap()
+    };
+    let letter = if cell.part == "왼쪽" { "L" } else { "R" };
+    // 버즈에 적힌 글자와 같다
+    let side = tile(letter, colors)
+        .size(px(22.))
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .id(cell.part)
+        .tooltip(tip(cell.part, colors));
+    let note = (!cell.note.is_empty()).then(|| {
+        let picture = match cell.note.as_str() {
+            "확인 중" => parts::spinner(15., colors.muted, cx),
+            "충전 중" | "충전 예상" => icons::icon("battery-charging", 16., colors.charging),
+            "꺼짐" => icons::icon("power-off", 15., colors.muted),
+            _ => icons::icon("hourglass", 15., colors.muted),
+        };
+        muted()
+            .mt(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(picture)
+            .child(cell.note.clone())
+    });
+    let number = if cell.live { colors.text } else { colors.muted };
+    let key = |name: &str| SharedString::from(format!("{} {name}", cell.part));
+    let bar = if waiting {
+        parts::bone(key("wait"), relative(1.), 6., colors).into_any_element()
+    } else {
+        let fill = div().h_full().rounded_full().bg(rgb(bar)).with_spring(
+            key("fill"),
+            SpringAnimation::new(parts::SNAP).to(filled).from(0.),
+            |fill, at| fill.w(relative(at.clamp(0., 1.))),
+        );
+        div()
+            .h(px(6.))
+            .rounded_full()
+            .bg(rgb(colors.track))
+            .child(fill)
+            .into_any_element()
+    };
+    let percent = if waiting && cell.percent.is_none() {
+        parts::bone(key("number"), px(64.), 22., colors).into_any_element()
+    } else {
+        percent.into_any_element()
+    };
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .child(muted().line_height(px(16.)).child(cell.part))
-        .child(number.line_height(px(32.)).font_weight(FontWeight::BOLD))
-        .child(track.child(div().h_full().w(filled).rounded_full().bg(rgb(bar))))
         .child(
-            muted()
-                .mt(px(5.))
-                .line_height(px(16.))
-                .text_size(px(11.))
-                .child(cell.note.clone()),
+            div()
+                .h(px(34.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(side)
+                .child(
+                    div()
+                        .line_height(px(34.))
+                        .text_size(px(if cell.estimated { 20. } else { 26. }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(number))
+                        .whitespace_nowrap()
+                        .child(percent),
+                ),
         )
+        .child(bar)
+        .children(note)
 }
