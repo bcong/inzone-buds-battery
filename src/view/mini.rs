@@ -3,7 +3,7 @@
 use super::icons::icon;
 use super::parts::{Look, Palette, icon_button, spinner, tip};
 use super::{IN_LINE, View};
-use crate::app::{Battery, Cell, Message, Row};
+use crate::app::{Battery, Cell, MenuAction, Message, Row};
 use gpui_kit::*;
 
 const LINE: f32 = 42.;
@@ -52,10 +52,12 @@ impl View {
         });
         let larger = icon_button("larger", "maximize-2", "큰 창으로", Look::Ghost, colors)
             .w(px(34.))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.battery
-                    .update(cx, |battery, cx| battery.set_mini(false, cx));
-            }));
+            .on_click({
+                let messages = messages.clone();
+                move |_, _, _| {
+                    let _ = messages.try_send(Message::Menu(MenuAction::Mini(false)));
+                }
+            });
         let hide = icon_button("hide", "minus", "창 숨기기", Look::Ghost, colors)
             .w(px(34.))
             .on_click(move |_, _, _| {

@@ -89,7 +89,7 @@ pub fn of_choice(name: &str) -> Option<&'static str> {
     })
 }
 
-const ICONS: [(&str, &[u8]); 59] = [
+const ICONS: [(&str, &[u8]); 58] = [
     (
         "arrow-left-right",
         include_bytes!("../../assets/icons/arrow-left-right.svg"),
@@ -225,10 +225,6 @@ const ICONS: [(&str, &[u8]); 59] = [
         include_bytes!("../../assets/icons/picture-in-picture-2.svg"),
     ),
     ("plus", include_bytes!("../../assets/icons/plus.svg")),
-    (
-        "sparkles",
-        include_bytes!("../../assets/icons/sparkles.svg"),
-    ),
     ("x", include_bytes!("../../assets/icons/x.svg")),
 ];
 

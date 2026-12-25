@@ -48,7 +48,7 @@ impl History {
     pub fn add(&mut self, date: u32, side: usize, last: Option<Reading>, now: Reading) {
         let Some(last) = last else { return };
         let seconds = now.at - last.at;
-        if !(1..=GAP).contains(&seconds) || now.percent > last.percent || side > 1 {
+        if !(0..=GAP).contains(&seconds) || now.percent > last.percent || side > 1 {
             return;
         }
         if self.0.last().is_none_or(|day| day.date != date) {

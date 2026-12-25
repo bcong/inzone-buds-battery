@@ -8,7 +8,7 @@ mod panel;
 mod parts;
 mod sync;
 
-use crate::app::{Battery, Cell, Color, Message, Row};
+use crate::app::{Battery, Cell, Color, MenuAction, Message, Row};
 use crate::news;
 use crate::update::{self, Update};
 use gpui_kit::*;
@@ -203,7 +203,8 @@ fn page_size(page: &Page, battery: &Battery, most: Size<Pixels>) -> Size<Pixels>
         let plan = battery.plan(source);
         return size(px(sync::width(&plan)), px(sync::height(&plan))).min(&most);
     }
-    let cards = battery.cards();
+    // 버즈가 없어도 변경사항이 들어갈 자리는 있어야 한다
+    let cards = battery.cards().max(usize::from(battery.news()));
     let across = cards.clamp(2, IN_LINE) as f32;
     let down = cards.div_ceil(IN_LINE) as f32;
     let cards = if cards == 0 {
@@ -519,8 +520,8 @@ impl View {
                 icon_button("mini", "picture-in-picture-2", name, Look::Ghost, colors).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.go(Page::Home, window, cx);
-                        this.battery
-                            .update(cx, |battery, cx| battery.set_mini(true, cx));
+                        let messages = this.battery.read(cx).messages();
+                        let _ = messages.try_send(Message::Menu(MenuAction::Mini(true)));
                     }),
                 ),
             );
