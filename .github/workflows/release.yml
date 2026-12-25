@@ -1,0 +1,24 @@
+# v1.2.3 같은 태그를 올리면 실행 파일을 빌드해 Releases에 올린다.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: 올리기
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "target/release/inzone-battery.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  inzone-battery.exe" | Set-Content inzone-battery.exe.sha256
+          gh release create $env:GITHUB_REF_NAME $exe inzone-battery.exe.sha256 --title $env:GITHUB_REF_NAME --generate-notes

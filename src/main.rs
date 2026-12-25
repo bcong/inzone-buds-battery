@@ -1,0 +1,108 @@
+//! 소니 INZONE Buds 두 대의 배터리를 동시에 보여 주는 작은 창. 버즈에는 읽기 요청만 보낸다.
+// 배포 빌드에서는 콘솔 창을 띄우지 않는다.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod dongles;
+mod drain;
+mod monitor;
+mod protocol;
+mod store;
+mod tray;
+mod view;
+
+use app::{Battery, MenuAction, Message};
+use gpui_kit::*;
+use tray::Tray;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows_core::{Owned, w};
+
+fn main() {
+    let Some(show_again) = first_instance() else {
+        return; // 이미 떠 있는 쪽이 창을 보여 준다
+    };
+    gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let (sender, messages) = async_channel::unbounded();
+            let (clicks, clicked) = async_channel::unbounded();
+            let again = sender.clone();
+            std::thread::spawn(move || {
+                let event = show_again;
+                // SAFETY: 이벤트 핸들은 이 스레드가 갖고 있어 기다리는 동안 닫히지 않는다.
+                while unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) }.0 == 0 {
+                    if again.send_blocking(Message::Show).is_err() {
+                        break;
+                    }
+                }
+            });
+            let battery = cx.new(|_| Battery::new(sender.clone()));
+            let tray = match Tray::new(&battery.read(cx).saved, sender.clone(), clicks) {
+                Ok(tray) => std::rc::Rc::new(tray),
+                Err(error) => {
+                    eprintln!("작업 표시줄 아이콘을 만들 수 없습니다: {error:#}");
+                    return cx.quit();
+                }
+            };
+            battery.update(cx, |battery, cx| battery.show(cx));
+
+            let tooltip = tray.clone();
+            cx.observe(&battery, move |battery, cx| {
+                tooltip.set_tooltip(&battery.read(cx).tooltip())
+            })
+            .detach();
+            let menu = tray.clone();
+            cx.spawn(async move |_| {
+                while let Ok(event) = clicked.recv().await {
+                    if let Some(action) = menu.clicked(&event) {
+                        let _ = sender.try_send(Message::Menu(action));
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                while let Ok(message) = messages.recv().await {
+                    if matches!(message, Message::WindowMenu) {
+                        // 메뉴가 떠 있는 동안 다른 일이 돌 수 있도록 앱을 빌리지 않은 채로 띄운다
+                        tray.show_menu();
+                        continue;
+                    }
+                    cx.update(|cx| handle(message, &battery, &tray, cx));
+                }
+            })
+            .detach();
+        });
+}
+
+fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App) {
+    battery.update(cx, |battery, cx| match message {
+        Message::Scanned(found) => battery.scanned(found, cx),
+        Message::Dongle(session, event) => battery.received(session, event, cx),
+        Message::Toggle | Message::Menu(MenuAction::Toggle) => battery.toggle(cx),
+        Message::Show => battery.show(cx),
+        Message::Menu(MenuAction::OnTop(on)) => battery.set_on_top(on, cx),
+        Message::Menu(MenuAction::AutoSwitch(on)) => battery.set_auto_switch(on),
+        Message::Menu(MenuAction::Autostart(on)) => tray.set_autostart(on),
+        Message::Menu(MenuAction::Quit) => {
+            battery.saved.save();
+            cx.quit();
+        }
+        Message::WindowMenu => {}
+    });
+}
+
+/// 처음 켠 것이면 "다시 켰음"을 알리는 이벤트 핸들을 준다. 이미 떠 있으면 그쪽에 알리고 `None`.
+fn first_instance() -> Option<isize> {
+    // SAFETY: 이름 있는 이벤트를 만들거나 연다. 처음이면 프로그램이 끝날 때까지 일부러 닫지 않는다.
+    unsafe {
+        let event = CreateEventW(None, false, false, w!("InzoneBattery.Show")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = SetEvent(*Owned::new(event));
+            return None;
+        }
+        Some(event.0 as isize)
+    }
+}
