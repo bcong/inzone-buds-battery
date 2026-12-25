@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{
 use windows_core::{HSTRING, Owned, PCWSTR, w};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const LATEST: &str = "https://api.github.com/repos/bcong/inzone-buds-battery/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/bcong/inzone-desk/releases/latest";
 /// 받을 파일은 이 계정의 릴리스에 있는 것만 믿는다.
 const TRUSTED: &str = "https://github.com/bcong/";
 const FILE: &str = "inzone-desk.exe";
