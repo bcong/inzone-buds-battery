@@ -4,7 +4,9 @@ use crate::audio;
 use crate::deck;
 use crate::dongles::{self, Dongle};
 use crate::drain::Reading;
+use crate::games::{self, Game, Watched};
 use crate::monitor::{self, Event};
+use crate::news;
 use crate::protocol::{Levels, Link, Reply};
 use crate::settings::{self, Values, WINDOWS_VOLUME};
 use crate::shortcuts::{self, Action, Shortcuts};
@@ -14,7 +16,7 @@ use crate::view::{self, View};
 use async_channel::Sender;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc;
+use std::sync::{PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -37,6 +39,8 @@ pub enum Message {
         title: String,
         text: String,
     },
+    /// 정해 둔 게임 가운데 지금 켜진 것의 파일 이름
+    Playing(BTreeSet<String>),
     /// 단축키를 눌렀다
     Shortcut(u32),
     /// Stream Deck 플러그인이 묻거나 시킨 일. 답은 바로 보낸다.
@@ -49,6 +53,7 @@ pub enum MenuAction {
     FullAlert(bool),
     AutoUpdate(bool),
     OnTop(bool),
+    Mini(bool),
     AutoSwitch(bool),
     Autostart(bool),
     Quit,
@@ -67,6 +72,8 @@ struct Connected {
     refused: BTreeSet<u8>,
     /// 케이스에 있는 이어폰이 다 찼는지. 케이스에 있는 것이 없으면 `None`.
     full: Option<bool>,
+    /// 배터리가 부족하다고 이미 알린 쪽
+    low: [bool; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +145,11 @@ pub struct Battery {
     pub shortcuts: Shortcuts,
     /// 새 키를 기다리는 단축키와, 방금 누른 키를 쓸 수 없는 이유
     pub recording: Option<(Action, Option<String>)>,
+    /// 새 버전의 변경사항을 띄울지
+    news: bool,
+    watched: Watched,
+    /// 켜져 있는 게임. 아직 확인하지 못했으면 `None`이고 그동안은 설정을 되돌리지 않는다.
+    playing: Option<BTreeSet<String>>,
     /// Stream Deck 플러그인이 마지막으로 물어본 때
     deck_seen: Option<Instant>,
     connected: Vec<Connected>,
@@ -170,7 +182,16 @@ impl Battery {
             });
         }
         deck::listen(messages.clone());
-        let saved = Saved::load();
+        let mut saved = Saved::load();
+        // 처음 쓰는 사람에게는 달라진 점이 없다
+        let known = saved.seen.as_deref() == Some(update::VERSION);
+        let news = !known && saved.names_told && !news::of(update::VERSION).is_empty();
+        if !news && !known {
+            saved.seen = Some(update::VERSION.into());
+        }
+        let watched = Watched::default();
+        watch_games(&watched, &saved);
+        games::watch(watched.clone(), messages.clone());
         let mut shortcuts = Shortcuts::new(messages.clone());
         shortcuts.start(&saved.shortcuts);
         Self {
@@ -181,6 +202,9 @@ impl Battery {
             restart: false,
             shortcuts,
             recording: None,
+            news,
+            watched,
+            playing: None,
             deck_seen: None,
             connected: Vec::new(),
             sessions: 0,
@@ -261,6 +285,7 @@ impl Battery {
             sent: BTreeSet::new(),
             refused: BTreeSet::new(),
             full: None,
+            low: [false; 2],
         });
     }
 
@@ -268,6 +293,7 @@ impl Battery {
         let Some(at) = self.connected.iter().position(|c| c.session == session) else {
             return;
         };
+        let read = matches!(event, Event::Reply(Reply::Settings(_)));
         let one = &mut self.connected[at];
         let known = self
             .saved
@@ -321,6 +347,9 @@ impl Battery {
                     self.follow(endpoint, before, link.any());
                 }
             }
+        }
+        if read {
+            self.follow_game(cx);
         }
         self.refresh(cx);
     }
@@ -429,6 +458,7 @@ impl Battery {
             (name.is_none(), name, c.dongle.usb_id.clone())
         });
         self.alert_when_full();
+        self.alert_when_low();
         let nothing = Known::default();
         let known = |one: &Connected| {
             let known = self.saved.dongles.get(&one.dongle.usb_id);
@@ -627,6 +657,122 @@ impl Battery {
         }
     }
 
+    /// 확인을 기다리는 안내가 없을 때만 작은 창으로 보인다.
+    pub fn mini(&self) -> bool {
+        self.saved.mini && !self.names_untold() && !self.news()
+    }
+
+    pub fn set_mini(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.record(None, cx);
+        self.saved.mini = on;
+        self.saved.save();
+        self.show(cx);
+        cx.notify();
+    }
+
+    /// 이름이 Windows와 동기화된다는 안내를 아직 확인하지 않았는지
+    pub fn names_untold(&self) -> bool {
+        self.scanned && !self.rows.is_empty() && !self.saved.names_told
+    }
+
+    /// 변경사항을 보여 줄 때인지
+    pub fn news(&self) -> bool {
+        self.news && !self.names_untold()
+    }
+
+    pub fn show_news(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.news = on;
+        if !on {
+            self.saved.seen = Some(update::VERSION.into());
+            self.saved.save();
+        }
+        cx.notify();
+    }
+
+    pub fn playing(&mut self, running: BTreeSet<String>, cx: &mut Context<Self>) {
+        self.playing = Some(running);
+        self.follow_game(cx);
+        cx.notify();
+    }
+
+    pub fn is_playing(&self, exe: &str) -> bool {
+        self.playing.as_ref().is_some_and(|p| p.contains(exe))
+    }
+
+    /// 켜진 게임에 맞춰 연결된 버즈를 바꾸고, 게임이 끝났으면 되돌린다.
+    fn follow_game(&mut self, cx: &mut Context<Self>) {
+        let Some(running) = &self.playing else { return };
+        let game = running.iter().find_map(|exe| self.saved.games.get(exe));
+        let game = game.cloned();
+        let linked: Vec<(String, Values)> = self
+            .connected
+            .iter()
+            .filter(|c| c.linked())
+            .map(|c| {
+                // 이번 연결에서 읽은 값만 믿는다. 옛값을 기억하면 엉뚱한 값으로 되돌리게 된다.
+                let mut values = self.values(&c.dongle.usb_id);
+                values.retain(|id, _| c.fresh.contains(id));
+                (c.dongle.usb_id.clone(), values)
+            })
+            .collect();
+        for (usb_id, values) in linked {
+            let known = self.saved.dongles.entry(usb_id.clone()).or_default();
+            let changes = games::follow(game.as_ref(), &values, &mut known.borrowed);
+            for (id, value) in changes {
+                self.change(&usb_id, id, value, cx);
+            }
+        }
+        self.unsaved = true;
+    }
+
+    /// 게임을 더하거나 고친다. `None`이면 지운다.
+    pub fn set_game(&mut self, exe: &str, game: Option<Game>, cx: &mut Context<Self>) {
+        match game {
+            Some(game) => self.saved.games.insert(exe.to_owned(), game),
+            None => self.saved.games.remove(exe),
+        };
+        watch_games(&self.watched, &self.saved);
+        self.saved.save();
+        self.follow_game(cx);
+        cx.notify();
+    }
+
+    /// 소리 나는 버즈의 지금 음량. 게임 음량을 정할 때 여기서 시작한다.
+    pub fn volume(&self) -> Option<u8> {
+        let values = self.values(&self.main_buds()?.dongle.usb_id);
+        values.get(&settings::VOLUME)?.get(1).copied()
+    }
+
+    pub fn history(&self, usb_id: &str) -> Option<&crate::history::History> {
+        self.saved.dongles.get(usb_id).map(|known| &known.history)
+    }
+
+    pub fn set_low_alert(&mut self, percent: u8, cx: &mut Context<Self>) {
+        self.saved.low_alert = percent;
+        self.saved.save();
+        self.alert_when_low();
+        cx.notify();
+    }
+
+    /// 이어폰이 정한 퍼센트까지 줄면 한 번 알린다. 다시 넘게 차기 전에는 되풀이하지 않는다.
+    fn alert_when_low(&mut self) {
+        let limit = self.saved.low_alert;
+        for one in &mut self.connected {
+            let Some(levels) = one.now else { continue };
+            if !newly_low(levels, limit, &mut one.low) {
+                continue;
+            }
+            let low = ["왼쪽", "오른쪽"].into_iter().zip(levels.percent);
+            let low = low.filter_map(|(part, p)| Some(format!("{part} {}%", p?)));
+            let low: Vec<String> = low.collect();
+            let row = self.rows.iter().find(|r| r.usb_id == one.dongle.usb_id);
+            let _ = self.messages.try_send(Message::Notify {
+                title: format!("{} 배터리 부족", full_name(row)),
+                text: low.join(", "),
+            });
+        }
+    }
+
     pub fn set_full_alert(&mut self, on: bool) {
         self.saved.full_alert = on;
         self.saved.save();
@@ -645,8 +791,6 @@ impl Battery {
                 && self.saved.full_alert
             {
                 let row = self.rows.iter().find(|r| r.usb_id == one.dongle.usb_id);
-                let name = row.map_or("INZONE Buds", |r| &r.name);
-                let color = row.map_or("", |r| r.color.name);
                 let reported = one.now.is_some_and(|l| l.charging[0] || l.charging[1]);
                 let (what, text) = if reported {
                     ("충전 완료", "이어폰 배터리가 100%입니다.")
@@ -657,7 +801,7 @@ impl Battery {
                     )
                 };
                 let _ = self.messages.try_send(Message::Notify {
-                    title: format!("{} {what}", format!("{name} {color}").trim()),
+                    title: format!("{} {what}", full_name(row)),
                     text: text.into(),
                 });
             }
@@ -1071,6 +1215,35 @@ fn away(link: Option<Link>) -> [bool; 2] {
     ]
 }
 
+/// 알림에 쓰는 이름. 이름에 색이 없으면 붙인다.
+fn full_name(row: Option<&Row>) -> String {
+    let Some(row) = row else {
+        return "INZONE Buds".into();
+    };
+    if row.name.contains(row.color.name) {
+        row.name.clone()
+    } else {
+        format!("{} {}", row.name, row.color.name)
+    }
+}
+
+fn watch_games(watched: &Watched, saved: &Saved) {
+    let names = saved.games.keys().cloned().collect();
+    *watched.lock().unwrap_or_else(PoisonError::into_inner) = names;
+}
+
+/// 어느 한쪽이 방금 부족해졌는지. 다른 쪽을 이미 알렸으면 또 알리지 않는다.
+fn newly_low(levels: Levels, limit: u8, told: &mut [bool; 2]) -> bool {
+    let before = *told;
+    for (i, told) in told.iter_mut().enumerate() {
+        // 답하지 않는 쪽은 알린 적이 있는지만 그대로 기억한다
+        if let Some(percent) = levels.percent[i] {
+            *told = limit > 0 && !levels.charging[i] && percent <= limit;
+        }
+    }
+    before == [false; 2] && *told != before
+}
+
 /// 케이스에 있는(충전 중이거나 꺼진) 이어폰이 모두 찼는지
 fn docked_full(link: Option<Link>, now: Option<Levels>, known: &Known, at: i64) -> Option<bool> {
     let levels = now.unwrap_or_default();
@@ -1096,6 +1269,13 @@ fn remember(known: &mut Known, levels: Levels) {
         // 케이스는 소모를 재지 않는다
         if let Some(drain) = known.drains.get_mut(i) {
             drain.add(last, now);
+            if !levels.charging[i] {
+                let day = local(at);
+                let date = u32::from(day.wYear) * 10_000
+                    + u32::from(day.wMonth) * 100
+                    + u32::from(day.wDay);
+                known.history.add(date, i, last, now);
+            }
         }
     }
 }
@@ -1381,7 +1561,34 @@ mod tests {
             sent: BTreeSet::new(),
             refused: BTreeSet::new(),
             full: None,
+            low: [false; 2],
         }
+    }
+
+    #[test]
+    fn warns_about_low_buds_once() {
+        let levels = |left, right, charging| Levels {
+            percent: [left, right, Some(5)],
+            charging: [charging, false, false],
+        };
+        let mut told = [false; 2];
+        let mut low =
+            |left, right, charging| newly_low(levels(left, right, charging), 20, &mut told);
+        assert!(!low(Some(21), Some(30), false));
+        assert!(low(Some(20), Some(30), false));
+        assert!(!low(Some(19), Some(29), false));
+        // 오른쪽까지 줄거나 잠깐 끊겨도 되풀이하지 않는다
+        assert!(!low(Some(18), Some(20), false));
+        assert!(!low(None, None, false));
+        assert!(!low(Some(17), Some(20), false));
+        // 충전한 뒤에는 다시 알린다
+        assert!(!low(Some(18), Some(60), true));
+        assert!(low(Some(20), Some(50), false));
+        assert!(!newly_low(
+            levels(Some(0), Some(1), false),
+            0,
+            &mut [false; 2]
+        ));
     }
 
     #[test]

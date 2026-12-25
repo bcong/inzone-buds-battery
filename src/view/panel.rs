@@ -1,9 +1,13 @@
 //! 카드를 누르면 아래에 열리는 버즈 설정·정보와 프로그램 옵션
 
 use super::icons::{self, icon};
-use super::parts::{self, Click, Look, Palette, button, icon_button, labeled, panel, switch, tile};
+use super::parts::{
+    self, Click, Look, Palette, button, icon_button, labeled, panel, switch, tile, tip,
+};
 use super::{Page, Tab, View};
 use crate::app::{COLORS, MenuAction, Message, Row};
+use crate::history::{self, Day};
+use crate::news;
 use crate::settings::{self, Control, LINES, Line, MIC_LINE, Values};
 use crate::shortcuts::{self, Action};
 use crate::tray;
@@ -15,16 +19,28 @@ use gpui_kit::base::slider::{
 use gpui_kit::*;
 
 const LINE: f32 = 54.;
-const OPTION: f32 = 64.;
+const OPTION: f32 = 58.;
 /// 탭의 이름과 그림
-const TABS: [(Tab, &str, &str); 6] = [
+const TABS: [(Tab, &str, &str); 7] = [
     (Tab::Sound, "소리", "volume-2"),
     (Tab::Noise, "소음", "audio-lines"),
     (Tab::Touch, "터치", "hand"),
     (Tab::Power, "전원", "power"),
     (Tab::Buds, "버즈", "headphones"),
+    (Tab::History, "기록", "chart-column"),
     (Tab::Facts, "정보", "info"),
 ];
+/// 그래프에 보이는 날 수와 막대가 서는 높이
+const DAYS: usize = 14;
+const CHART: f32 = 178.;
+
+/// 옵션의 쪽
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Options {
+    General,
+    Keys,
+    Games,
+}
 
 /// 탭에 나오는 설정(`LINES`의 자리)
 fn lines_of(tab: Tab) -> std::ops::Range<usize> {
@@ -33,7 +49,7 @@ fn lines_of(tab: Tab) -> std::ops::Range<usize> {
         Tab::Noise => 4..9,
         Tab::Power => 9..13,
         Tab::Touch => 13..15,
-        Tab::Buds | Tab::Facts => 0..0,
+        Tab::Buds | Tab::History | Tab::Facts => 0..0,
     }
 }
 
@@ -234,6 +250,7 @@ impl View {
                 });
                 list("facts", lines, colors).into_any_element()
             }
+            Tab::History => self.draw_history(row, colors, cx).into_any_element(),
             Tab::Buds => {
                 let note = div()
                     .text_size(px(12.))
@@ -555,26 +572,28 @@ impl View {
     }
 
     pub(super) fn draw_options(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let show = |keys: bool| -> Click {
+        let show = |options: Options| -> Click {
             Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.battery
                     .update(cx, |battery, cx| battery.record(None, cx));
-                this.keys = keys;
+                this.options = options;
+                this.picking = None;
                 // 새 키를 받을 수 있게
                 this.focus.focus(window, cx);
                 cx.notify();
             }))
         };
         let choices = vec![
-            ("settings-2", "일반", show(false)),
-            ("keyboard", "단축키·Stream Deck", show(true)),
+            ("settings-2", "일반", show(Options::General)),
+            ("keyboard", "단축키·Stream Deck", show(Options::Keys)),
+            ("gamepad-2", "게임", show(Options::Games)),
         ];
-        let tabs = parts::tabs("options tabs", usize::from(self.keys), choices, colors);
-        let lines = if self.keys {
-            self.draw_shortcuts(colors, cx)
-        } else {
-            self.draw_general(colors, cx)
+        let (at, lines) = match self.options {
+            Options::General => (0, self.draw_general(colors, cx).into_any_element()),
+            Options::Keys => (1, self.draw_shortcuts(colors, cx).into_any_element()),
+            Options::Games => (2, self.draw_games(colors, cx).into_any_element()),
         };
+        let tabs = parts::tabs("options tabs", at, choices, colors);
         panel(colors)
             .h(px(OPTIONS_HEIGHT))
             .p(px(10.))
@@ -586,7 +605,7 @@ impl View {
     }
 
     /// 하는 일마다 정해 둔 키, 그 아래에 Stream Deck 플러그인
-    fn draw_shortcuts(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+    fn draw_shortcuts(&self, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let battery = self.battery.read(cx);
         let mut lines: Vec<Div> = Vec::new();
         for action in Action::ALL {
@@ -650,10 +669,10 @@ impl View {
                 .on_click(|_, _, cx| cx.open_url(update::PLUGIN))
         });
         lines.push(deck.h(px(OPTION)).children(get));
-        boxed(lines, colors)
+        list("shortcuts", lines, colors)
     }
 
-    fn draw_general(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+    fn draw_general(&self, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let saved = &self.battery.read(cx).saved;
         let options = [
             (
@@ -694,34 +713,131 @@ impl View {
         ];
         let messages = self.battery.read(cx).messages().clone();
         let version = self.draw_update(colors, cx);
+        let low = self.draw_low_alert(colors, cx);
         let lines = options.map(|(picture, label, about, on, action)| {
             let messages = messages.clone();
-            let text = div()
-                .flex_1()
-                .line_height(px(21.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(colors.muted))
-                        .child(about),
-                );
-            div()
-                .h(px(OPTION))
+            option(picture, label, about, colors).child(switch(label, on, colors).on_click(
+                move |_, _, _| {
+                    let _ = messages.try_send(Message::Menu(action));
+                },
+            ))
+        });
+        let mut lines: Vec<Div> = lines.into_iter().chain([version]).collect();
+        lines.insert(2, low);
+        list("general", lines, colors)
+    }
+
+    fn draw_low_alert(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let now = self.battery.read(cx).saved.low_alert;
+        let mut group = group(colors);
+        for (name, percent) in [("끔", 0), ("10%", 10), ("20%", 20), ("30%", 30)] {
+            let one = choice(name.into(), name, percent == now, colors);
+            group = group.child(one.on_click(cx.listener(move |this, _, _, cx| {
+                this.battery
+                    .update(cx, |battery, cx| battery.set_low_alert(percent, cx));
+            })));
+        }
+        let about = "이만큼 남으면 한 번 알려 줍니다";
+        option("battery-low", "배터리 부족 알림", about, colors).child(group)
+    }
+
+    /// 날마다 양쪽이 시간당 몇 퍼센트씩 닳았는지
+    fn draw_history(&self, row: &Row, colors: &Palette, cx: &App) -> Div {
+        let history = self.battery.read(cx).history(&row.usb_id);
+        let days = history.map(|h| h.days(DAYS)).unwrap_or_default();
+        let rates = history.and_then(history::History::rates);
+        let muted = || div().text_size(px(13.)).text_color(rgb(colors.muted));
+        let (title, about) = match rates {
+            Some(rates) => (
+                history::verdict(rates),
+                format!("시간당 왼쪽 {:.1}%, 오른쪽 {:.1}%", rates[0], rates[1]),
+            ),
+            None => (
+                "소모를 기록하는 중".into(),
+                "양쪽을 두 시간 넘게 쓰면 어느 쪽이 빨리 닳는지 나옵니다".into(),
+            ),
+        };
+        let key = |name: &'static str, color: u32| {
+            muted()
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(tile(icon(picture, 18., colors.accent), colors))
-                .child(text)
-                .child(switch(label, on, colors).on_click(move |_, _, _| {
-                    let _ = messages.try_send(Message::Menu(action));
-                }))
+                .gap(px(6.))
+                .child(div().size(px(10.)).rounded(px(3.)).bg(rgb(color)))
+                .child(name)
+        };
+        let head = div()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .line_height(px(21.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(muted().child(about)),
+            )
+            .child(key("왼쪽", colors.accent))
+            .child(key("오른쪽", colors.edge));
+        let page = div().flex().flex_col().gap(px(16.)).pt(px(4.)).child(head);
+        if days.is_empty() {
+            let text = "하루에 30분 넘게 쓴 날부터 여기에 그래프가 쌓입니다.";
+            return page.child(
+                muted()
+                    .h(px(CHART))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(labeled("chart-column", text, colors.muted)),
+            );
+        }
+        let most = days.iter().flat_map(Day::rates).flatten();
+        // 눈금 넷이 딱 떨어지게
+        let top = (most.fold(4., f64::max) / 4.).ceil() * 4.;
+        let grid = (0..=4).map(|step| {
+            let at = f64::from(step) / 4.;
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(CHART * (1. - at as f32) - 8.))
+                .h(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(rgb(colors.muted))
+                .child(
+                    div()
+                        .w(px(34.))
+                        .text_right()
+                        .child(format!("{:.0}%", top * at)),
+                )
+                .child(div().flex_1().h(px(1.)).bg(rgb(colors.line)))
         });
-        boxed(lines.into_iter().chain([version]), colors)
+        let bars = days.iter().map(|day| draw_day(day, top, colors));
+        page.child(
+            div()
+                .relative()
+                .h(px(CHART + 24.))
+                .mx(px(8.))
+                .children(grid)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(42.))
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .children(bars),
+                ),
+        )
     }
 
     /// 지금 버전과 업데이트 단추
-    fn draw_update(&self, colors: &Palette, cx: &App) -> Div {
+    fn draw_update(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let battery = self.battery.read(cx);
         let color = colors.muted;
         let (state, action) = match &battery.update {
@@ -755,6 +871,14 @@ impl View {
                     .child(format!("버전 {}", update::VERSION)),
             )
             .child(state.text_size(px(13.)).text_color(rgb(color)));
+        let news = (!news::of(update::VERSION).is_empty()).then(|| {
+            button("changes", "변경사항", Look::Ghost, colors).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.battery
+                        .update(cx, |battery, cx| battery.show_news(true, cx));
+                },
+            ))
+        });
         let messages = battery.messages().clone();
         let next = action.map(|label| {
             let look = match battery.update {
@@ -772,12 +896,94 @@ impl View {
             .gap(px(10.))
             .child(tile(icon("info", 18., colors.accent), colors))
             .child(text)
+            .children(news)
             .children(next)
     }
 }
 
-/// 어느 쪽을 봐도 같은 높이. 단축키 여섯 줄과 Stream Deck 한 줄이 더 길다.
-pub(super) const OPTIONS_HEIGHT: f32 = 42. + 8. + LINE * 6. + OPTION + 6. + 20. + 2.;
+/// 어느 쪽을 봐도 같은 높이. 일곱 줄인 일반이 가장 길다.
+pub(super) const OPTIONS_HEIGHT: f32 = 42. + 8. + OPTION * 7. + 20. + 2.;
+
+/// 그림, 이름과 설명이 있는 옵션 한 줄
+fn option(
+    picture: &'static str,
+    label: &'static str,
+    about: &'static str,
+    colors: &Palette,
+) -> Div {
+    let text = div()
+        .flex_1()
+        .line_height(px(21.))
+        .child(div().font_weight(FontWeight::MEDIUM).child(label))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(colors.muted))
+                .child(about),
+        );
+    div()
+        .h(px(OPTION))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(tile(icon(picture, 18., colors.accent), colors))
+        .child(text)
+}
+
+/// 하루의 두 막대. 마우스를 올리면 정확한 값이 나온다.
+fn draw_day(day: &Day, top: f64, colors: &Palette) -> Stateful<Div> {
+    let (month, date) = (day.date / 100 % 100, day.date % 100);
+    let rates = day.rates();
+    let bars = rates
+        .into_iter()
+        .zip([colors.accent, colors.edge])
+        .map(|(rate, color)| {
+            let height = rate.map_or(0., |rate| rate / top) as f32 * CHART;
+            div()
+                .w(px(12.))
+                .h(px(height))
+                .rounded_t(px(4.))
+                .bg(rgb(color))
+        });
+    let side = |name: &str, rate: Option<f64>| match rate {
+        Some(rate) => format!("{name} 시간당 {rate:.1}%"),
+        None => format!("{name} 기록 부족"),
+    };
+    let text = format!(
+        "{month}월 {date}일: {}, {}",
+        side("왼쪽", rates[0]),
+        side("오른쪽", rates[1])
+    );
+    let raised = colors.raised;
+    div()
+        .id(("day", day.date as usize))
+        .flex_1()
+        .min_w_0()
+        .max_w(px(72.))
+        .h_full()
+        .rounded(px(6.))
+        .hover(move |day| day.bg(rgba((raised << 8) | 0x60)))
+        .tooltip(tip(text, colors))
+        .child(
+            div()
+                .h(px(CHART))
+                .flex()
+                .items_end()
+                .justify_center()
+                .gap(px(2.))
+                .children(bars),
+        )
+        .child(
+            div()
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(rgb(colors.muted))
+                .child(format!("{month}/{date}")),
+        )
+}
 
 fn picture_of(action: Action) -> &'static str {
     match action {
@@ -791,7 +997,12 @@ fn picture_of(action: Action) -> &'static str {
 }
 
 /// 여럿 가운데 고르는 단추. 그림이 있으면 그림으로, 이름은 마우스를 올리면 나온다.
-fn choice(id: ElementId, name: &'static str, on: bool, colors: &Palette) -> Stateful<Div> {
+pub(super) fn choice(
+    id: ElementId,
+    name: &'static str,
+    on: bool,
+    colors: &Palette,
+) -> Stateful<Div> {
     match icons::of_choice(name) {
         Some(picture) => icon_button(id, picture, name, chosen(on), colors).w(px(42.)),
         None => button(id, name, chosen(on), colors),
@@ -799,12 +1010,12 @@ fn choice(id: ElementId, name: &'static str, on: bool, colors: &Palette) -> Stat
     .h(px(28.))
 }
 
-fn chosen(on: bool) -> Look {
+pub(super) fn chosen(on: bool) -> Look {
     if on { Look::Primary } else { Look::Ghost }
 }
 
 /// 줄들을 담은 상자. 길면 이 상자 안에서만 스크롤된다.
-fn list(
+pub(super) fn list(
     id: impl Into<ElementId>,
     lines: impl IntoIterator<Item = Div>,
     colors: &Palette,
@@ -871,7 +1082,7 @@ fn named(mark: Div, label: &str, state: Option<AnyElement>) -> Div {
 }
 
 /// 하나의 틀 안에 나란히 놓인 단추들
-fn group(colors: &Palette) -> Div {
+pub(super) fn group(colors: &Palette) -> Div {
     div()
         .flex()
         .flex_none()

@@ -1,16 +1,19 @@
 //! 배터리 창: 버즈 카드를 좌우로 놓고, 누른 버즈의 설정과 정보를 아래에 연다.
 
+mod games;
 mod icons;
 mod menu;
+mod mini;
 mod panel;
 mod parts;
 mod sync;
 
 use crate::app::{Battery, Cell, Color, Message, Row};
-use crate::update::Update;
+use crate::news;
+use crate::update::{self, Update};
 use gpui_kit::*;
 pub use icons::Icons;
-use panel::{Level, Renaming};
+use panel::{Level, Options, Renaming};
 pub use parts::app_icon;
 use parts::{Look, Palette, icon_button, tile, tip};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -49,8 +52,9 @@ pub struct View {
     tab: Tab,
     /// 터치 탭에서 보고 있는 쪽
     side: u8,
-    /// 옵션에서 단축키 쪽을 보고 있는지
-    keys: bool,
+    options: Options,
+    /// 게임을 더하려고 고르는 중인 프로그램들
+    picking: Option<games::Picking>,
     /// 동기화에서 뺀 버즈. 화면을 새로 열면 비워 모두 고른 상태로 시작한다.
     skipped: BTreeSet<String>,
     /// 마우스를 올린 카드
@@ -91,6 +95,7 @@ enum Tab {
     Touch,
     Power,
     Buds,
+    History,
     Facts,
 }
 
@@ -191,6 +196,9 @@ fn max_size(cx: &App) -> Size<Pixels> {
 }
 
 fn page_size(page: &Page, battery: &Battery, most: Size<Pixels>) -> Size<Pixels> {
+    if battery.mini() {
+        return mini::size_of(battery).min(&most);
+    }
     if let Page::Sync(source) = page {
         let plan = battery.plan(source);
         return size(px(sync::width(&plan)), px(sync::height(&plan))).min(&most);
@@ -354,13 +362,17 @@ impl View {
         ];
         let fonts = cx.text_system().all_font_names();
         let nice = fonts.iter().any(|name| name == "Pretendard");
+        let focus = cx.focus_handle();
+        // 첫 안내도 Enter로 닫을 수 있게
+        focus.focus(window, cx);
         Self {
             battery,
             size: home.size,
             page: Page::Home,
             tab: Tab::Sound,
             side: 0,
-            keys: false,
+            options: Options::General,
+            picking: None,
             skipped: BTreeSet::new(),
             hovered: None,
             opening: None,
@@ -372,7 +384,7 @@ impl View {
             menu: None,
             pictures: BTreeMap::new(),
             font: if nice { "Pretendard" } else { "Malgun Gothic" }.into(),
-            focus: cx.focus_handle(),
+            focus,
             _subscriptions: subscriptions,
         }
     }
@@ -382,6 +394,7 @@ impl View {
         self.battery
             .update(cx, |battery, cx| battery.record(None, cx));
         self.choosing = None;
+        self.picking = None;
         self.menu = None;
         let known = match (&self.page, &page) {
             (Page::Device(old, _), Page::Device(new, _)) => old == new,
@@ -426,7 +439,8 @@ impl View {
         if wanted != self.size {
             self.size = wanted;
             let wish = Bounds::new(self.home, wanted);
-            self.placed = fit(window, wish, self.page == Page::Home, cx);
+            let home = self.page == Page::Home || self.battery.read(cx).mini();
+            self.placed = fit(window, wish, home, cx);
         }
     }
 
@@ -496,6 +510,18 @@ impl View {
             title = title.child(
                 icon_button("options", "settings-2", "옵션", look(open), colors).on_click(
                     cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)),
+                ),
+            );
+        }
+        if !syncing {
+            let name = "작은 창으로";
+            title = title.child(
+                icon_button("mini", "picture-in-picture-2", name, Look::Ghost, colors).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.go(Page::Home, window, cx);
+                        this.battery
+                            .update(cx, |battery, cx| battery.set_mini(true, cx));
+                    }),
                 ),
             );
         }
@@ -667,19 +693,37 @@ impl Render for View {
             row.map_or(*colors, |r| base.tinted(Some(r.color)))
         });
         let menu = menu.and_then(|colors| self.draw_menu(&colors, window, cx));
-        let notice = self.names_untold(cx).then(|| {
-            let names = self.battery.read(cx).names_to_sync();
-            draw_notice(names, base, colors, cx)
-        });
+        let battery = self.battery.read(cx);
+        let (untold, news, mini) = (battery.names_untold(), battery.news(), battery.mini());
+        let notice = if untold {
+            let names = battery.names_to_sync();
+            Some(draw_notice(names, base, colors, cx))
+        } else {
+            news.then(|| draw_news(colors, cx))
+        };
+        let page = if mini {
+            self.draw_mini(&rows, base, colors, cx)
+        } else {
+            self.draw_page(&page, &rows, base, colors, cx)
+        };
         div()
             .id("battery")
             .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.names_untold(cx) {
+                let battery = this.battery.read(cx);
+                let (untold, news) = (battery.names_untold(), battery.news());
+                if untold {
                     if event.keystroke.key == "enter" {
                         this.battery
                             .update(cx, |battery, cx| battery.sync_names(cx));
+                    }
+                    return;
+                }
+                if news {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                        this.battery
+                            .update(cx, |battery, cx| battery.show_news(false, cx));
                     }
                     return;
                 }
@@ -707,19 +751,13 @@ impl Render for View {
             .text_color(rgb(colors.text))
             .text_size(px(14.))
             .font_family(self.font.clone())
-            .child(self.draw_page(&page, &rows, base, colors, cx))
+            .child(page)
             .children(menu)
             .children(notice)
     }
 }
 
 impl View {
-    /// 이름이 Windows와 동기화된다는 안내를 아직 확인하지 않았는지
-    fn names_untold(&self, cx: &App) -> bool {
-        let battery = self.battery.read(cx);
-        battery.scanned && !battery.rows.is_empty() && !battery.saved.names_told
-    }
-
     fn draw_page(
         &mut self,
         page: &Page,
@@ -782,7 +820,7 @@ impl View {
                 }
             }
             Page::Options => {
-                let options = self.draw_options(colors, cx).relative().flex_none();
+                let options = self.draw_options(colors, cx).relative().min_h(px(240.));
                 body = body.child(parts::enter("options in", options));
             }
             Page::Home | Page::Sync(_) => {}
@@ -824,20 +862,7 @@ fn draw_notice(
         this.battery
             .update(cx, |battery, cx| battery.sync_names(cx));
     });
-    let card = parts::panel(colors)
-        .relative()
-        .w_full()
-        .max_w(px(400.))
-        .p(px(18.))
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .child(
-            div()
-                .text_size(px(16.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("기본 이름과 Windows 이름이 동기화됩니다"),
-        )
+    let card = notice_card("기본 이름과 Windows 이름이 동기화됩니다", colors)
         .child(
             div()
                 .line_height(px(21.))
@@ -858,6 +883,84 @@ fn draw_notice(
         .child(div().flex().justify_end().child(
             parts::button("notice ok", "확인", parts::Look::Primary, colors).on_click(confirm),
         ));
+    cover(card)
+}
+
+/// 새 버전으로 바뀐 뒤 달라진 점
+fn draw_news(colors: &Palette, cx: &mut Context<View>) -> Div {
+    let close = cx.listener(|this, _: &ClickEvent, _, cx| {
+        this.battery
+            .update(cx, |battery, cx| battery.show_news(false, cx));
+    });
+    let lines = news::of(update::VERSION)
+        .into_iter()
+        .map(|line| match line {
+            news::Line::Title(title) => div()
+                .mt(px(4.))
+                .text_size(px(13.))
+                .text_color(rgb(colors.muted))
+                .child(title),
+            news::Line::Item(name, about) => div()
+                .flex()
+                .gap(px(9.))
+                .line_height(px(20.))
+                .child(
+                    div()
+                        .flex_none()
+                        .mt(px(7.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(colors.accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(name.map(|n| div().font_weight(FontWeight::MEDIUM).child(n)))
+                        .child(div().text_color(rgb(colors.muted)).child(about)),
+                ),
+        });
+    let title = format!("{} 버전에서 달라진 점", update::VERSION);
+    let card = notice_card(title, colors)
+        .max_w(px(480.))
+        .child(
+            div()
+                .id("news")
+                .max_h(px(212.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(lines),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .child(parts::button("news ok", "확인", Look::Primary, colors).on_click(close)),
+        );
+    cover(card)
+}
+
+fn notice_card(title: impl Into<SharedString>, colors: &Palette) -> Div {
+    parts::panel(colors)
+        .relative()
+        .w_full()
+        .max_w(px(400.))
+        .p(px(18.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+}
+
+/// 창 전체를 덮고 가운데에 안내를 놓는다.
+fn cover(card: Div) -> Div {
     div()
         .absolute()
         .inset_0()

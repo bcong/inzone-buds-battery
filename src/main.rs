@@ -1,5 +1,5 @@
 //! 소니 INZONE Buds 여러 대의 배터리와 설정을 동시에 보여 주는 작은 창.
-//! 버즈에는 읽기 요청을 보내고, 설정은 사용자가 동기화를 눌렀을 때만 바꾼다.
+//! 버즈에는 읽기 요청을 보내고, 설정은 사용자가 바꾸거나 정해 둔 때에만 바꾼다.
 // 배포 빌드에서는 콘솔 창을 띄우지 않는다.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -8,7 +8,10 @@ mod audio;
 mod deck;
 mod dongles;
 mod drain;
+mod games;
+mod history;
 mod monitor;
+mod news;
 mod protocol;
 mod settings;
 mod shortcuts;
@@ -103,6 +106,7 @@ fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App
         Message::Toggle | Message::Menu(MenuAction::Toggle) => battery.toggle(cx),
         Message::Show => battery.show(cx),
         Message::Update(update) => battery.updated(update, cx),
+        Message::Playing(running) => battery.playing(running, cx),
         Message::Shortcut(id) => battery.shortcut(id, cx),
         Message::Deck(request, reply) => {
             let _ = reply.try_send(battery.deck(&request, cx));
@@ -113,6 +117,7 @@ fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App
         Message::Menu(MenuAction::FullAlert(on)) => battery.set_full_alert(on),
         Message::Menu(MenuAction::AutoUpdate(on)) => battery.set_auto_update(on),
         Message::Menu(MenuAction::OnTop(on)) => battery.set_on_top(on, cx),
+        Message::Menu(MenuAction::Mini(on)) => battery.set_mini(on, cx),
         Message::Menu(MenuAction::AutoSwitch(on)) => battery.set_auto_switch(on),
         Message::Menu(MenuAction::Autostart(on)) => {
             // 실패하면 아래에서 체크가 실제 상태로 돌아온다

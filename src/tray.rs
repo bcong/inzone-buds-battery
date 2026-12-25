@@ -25,6 +25,7 @@ pub struct Tray {
     menu: Menu,
     toggle: MenuItem,
     on_top: CheckMenuItem,
+    mini: CheckMenuItem,
     auto_switch: CheckMenuItem,
     full_alert: CheckMenuItem,
     auto_update: CheckMenuItem,
@@ -45,6 +46,7 @@ impl Tray {
     ) -> Result<Self> {
         let toggle = MenuItem::new("배터리 창 보이기/숨기기", true, None);
         let on_top = CheckMenuItem::new("항상 위에 표시", true, saved.on_top, None);
+        let mini = CheckMenuItem::new("작은 창", true, saved.mini, None);
         let auto_switch = CheckMenuItem::new(
             "연결된 버즈로 소리 자동 전환",
             true,
@@ -59,6 +61,7 @@ impl Tray {
         menu.append_items(&[
             &toggle,
             &on_top,
+            &mini,
             &auto_switch,
             &full_alert,
             &auto_update,
@@ -89,6 +92,7 @@ impl Tray {
             menu,
             toggle,
             on_top,
+            mini,
             auto_switch,
             full_alert,
             auto_update,
@@ -108,6 +112,8 @@ impl Tray {
             Some(MenuAction::AutoUpdate(self.auto_update.is_checked()))
         } else if id == self.on_top.id() {
             Some(MenuAction::OnTop(self.on_top.is_checked()))
+        } else if id == self.mini.id() {
+            Some(MenuAction::Mini(self.mini.is_checked()))
         } else if id == self.auto_switch.id() {
             Some(MenuAction::AutoSwitch(self.auto_switch.is_checked()))
         } else if id == self.autostart.id() {
@@ -134,6 +140,7 @@ impl Tray {
     /// 창에서 바꾼 옵션을 메뉴의 체크에도 맞춘다.
     pub fn show_state(&self, saved: &Saved) {
         self.on_top.set_checked(saved.on_top);
+        self.mini.set_checked(saved.mini);
         self.auto_switch.set_checked(saved.auto_switch);
         self.full_alert.set_checked(saved.full_alert);
         self.auto_update.set_checked(saved.auto_update);

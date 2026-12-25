@@ -1,6 +1,8 @@
 //! 실행 파일 옆 settings.json에 남기는 설정과 마지막 값
 
 use crate::drain::{Drain, Reading};
+use crate::games::{Borrowed, Game};
+use crate::history::History;
 use crate::settings::Values;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,6 +14,9 @@ use std::path::PathBuf;
 pub struct Known {
     pub last: [Option<Reading>; 3],
     pub drains: [Drain; 2],
+    pub history: History,
+    /// 게임이 켜져 있어 잠시 바꿔 둔 설정
+    pub borrowed: BTreeMap<u8, Borrowed>,
     pub color: Option<u8>,
     /// 사용자가 직접 고른 색. 없으면 이어폰이 알려 준 색을 쓴다.
     pub chosen_color: Option<u8>,
@@ -34,11 +39,19 @@ pub struct Saved {
     pub auto_switch: bool,
     pub on_top: bool,
     pub full_alert: bool,
+    /// 이 퍼센트까지 줄면 알린다. 0이면 알리지 않는다.
+    pub low_alert: u8,
+    /// 배터리 숫자만 보이는 작은 창
+    pub mini: bool,
     /// 이름이 Windows와 동기화된다는 안내를 확인했는지. 그 전에는 Windows 이름을 바꾸지 않는다.
     pub names_told: bool,
     pub auto_update: bool,
     /// 마지막으로 바꿔 넣은 버전. 바꿨는데도 옛 버전이면 스스로 되풀이하지 않는다.
     pub installed: Option<String>,
+    /// 변경사항을 본 마지막 버전
+    pub seen: Option<String>,
+    /// 게임의 파일 이름(소문자)과 켜져 있는 동안의 설정
+    pub games: BTreeMap<String, Game>,
     /// 하는 일과 키. 처음에는 비어 있다. 모르는 이름이 있어도 나머지는 읽히게 글자로 둔다.
     pub shortcuts: BTreeMap<String, String>,
     pub dongles: BTreeMap<String, Known>,
@@ -51,9 +64,13 @@ impl Default for Saved {
             auto_switch: true,
             on_top: true,
             full_alert: true,
+            low_alert: 20,
+            mini: false,
             names_told: false,
             auto_update: true,
             installed: None,
+            seen: None,
+            games: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             dongles: BTreeMap::new(),
         }

@@ -118,7 +118,7 @@ impl View {
             return entries;
         }
         let saved = &battery.saved;
-        let (switch, top) = (saved.auto_switch, saved.on_top);
+        let (switch, top, mini) = (saved.auto_switch, saved.on_top, saved.mini);
         vec![
             Item("settings-2", "옵션", go(Page::Options)),
             Rule,
@@ -130,6 +130,11 @@ impl View {
             ),
             Check("pin", "항상 위에 표시", top, send(MenuAction::OnTop(!top))),
             Rule,
+            Item(
+                "picture-in-picture-2",
+                "작은 창",
+                send(MenuAction::Mini(!mini)),
+            ),
             Item("eye-off", "창 숨기기", send(MenuAction::Toggle)),
             Item("log-out", "종료", send(MenuAction::Quit)),
         ]

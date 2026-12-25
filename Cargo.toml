@@ -1,6 +1,6 @@
 [package]
 name = "inzone-desk"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 publish = false
 description = "INZONE Desk"
@@ -49,6 +49,7 @@ features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_Pipes",
   "Win32_System_Threading",
