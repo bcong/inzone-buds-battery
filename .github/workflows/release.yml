@@ -14,6 +14,9 @@ jobs:
       # 버전이 태그와 다르면 받은 프로그램이 업데이트를 되풀이한다
       - run: if ("v" + (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version -ne $env:GITHUB_REF_NAME) { exit 1 }
         shell: pwsh
+      # 변경사항을 적지 않았으면 빌드하기 전에 멈춘다
+      - run: .github/scripts/notes.ps1 $env:GITHUB_REF_NAME | Set-Content notes.md
+        shell: pwsh
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: 올리기
@@ -29,4 +32,4 @@ jobs:
           if ("v" + (Get-Content $manifest -Raw | ConvertFrom-Json).Version -ne "$env:GITHUB_REF_NAME.0") { exit 1 }
           Compress-Archive (Split-Path $manifest) plugin.zip
           Move-Item plugin.zip com.bcong.inzone-desk.streamDeckPlugin
-          gh release create $env:GITHUB_REF_NAME $exe inzone-desk.exe.sha256 com.bcong.inzone-desk.streamDeckPlugin --title $env:GITHUB_REF_NAME --generate-notes
+          gh release create $env:GITHUB_REF_NAME $exe inzone-desk.exe.sha256 com.bcong.inzone-desk.streamDeckPlugin --title $env:GITHUB_REF_NAME --notes-file notes.md
