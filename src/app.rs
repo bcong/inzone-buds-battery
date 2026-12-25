@@ -1,15 +1,17 @@
-//! 동글들의 현재 상태를 모아 화면에 보일 줄을 만들고, 연결된 버즈로 소리를 돌린다.
+//! 동글들의 현재 상태를 모아 화면에 보일 줄을 만들고, 연결된 버즈로 소리를 돌리고, 설정을 맞춘다.
 
 use crate::audio;
 use crate::dongles::{self, Dongle};
 use crate::drain::Reading;
 use crate::monitor::{self, Event};
 use crate::protocol::{Levels, Link, Reply};
+use crate::settings::{self, Values, WINDOWS_VOLUME};
 use crate::store::{Known, Saved};
 use crate::view::{self, View};
 use async_channel::Sender;
 use gpui_kit::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -23,11 +25,16 @@ pub enum Message {
     /// 창에서 오른쪽 클릭
     WindowMenu,
     Menu(MenuAction),
+    Notify {
+        title: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     Toggle,
+    FullAlert(bool),
     OnTop(bool),
     AutoSwitch(bool),
     Autostart(bool),
@@ -40,16 +47,59 @@ struct Connected {
     link: Option<Link>,
     now: Option<Levels>,
     checked: bool,
+    changes: mpsc::Sender<Values>,
+    /// 이번 연결에서 읽은 설정과 이미 써 달라고 보낸 설정
+    fresh: BTreeSet<u8>,
+    sent: BTreeSet<u8>,
+    refused: BTreeSet<u8>,
+    /// 케이스에 있는 이어폰이 다 찼는지. 케이스에 있는 것이 없으면 `None`.
+    full: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub usb_id: String,
     pub name: String,
-    pub color: Option<(&'static str, u32)>,
+    /// 이름을 지우면 쓰는 제품 이름
+    pub original: String,
+    pub color: Color,
+    /// 사용자가 색을 직접 골랐으면 참
+    pub color_chosen: bool,
     pub status: String,
     pub buds: [Cell; 2],
     pub case: Cell,
+    /// 설정이 아닌 정보의 이름과 값
+    pub details: Vec<(&'static str, String)>,
+    pub linked: bool,
+    /// 아직 첫 대답을 기다리는 중
+    pub waiting: bool,
+    /// 설정을 맞추려고 기다리는 항목 수
+    pub pending: usize,
+}
+
+/// 설정을 맞추기 전에 보여 줄 표
+pub struct Plan {
+    /// 기준이 먼저 온다
+    pub columns: Vec<Column>,
+    pub lines: Vec<PlanLine>,
+}
+
+pub struct Column {
+    pub usb_id: String,
+    pub name: String,
+    pub linked: bool,
+}
+
+pub struct PlanLine {
+    pub label: &'static str,
+    /// 읽지 못했으면 `None`
+    pub source: Option<String>,
+    pub targets: Vec<PlanCell>,
+}
+
+pub struct PlanCell {
+    pub now: Option<String>,
+    pub changes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,12 +109,16 @@ pub struct Cell {
     /// 지금 값이면 참, 마지막으로 받아 둔 값이면 거짓
     pub live: bool,
     pub charging: bool,
+    /// 케이스 안에서 충전됐다고 보고 셈한 값
+    pub estimated: bool,
     pub note: String,
 }
 
 pub struct Battery {
     pub saved: Saved,
     pub rows: Vec<Row>,
+    /// 동글을 한 번이라도 찾아 보았는지
+    pub scanned: bool,
     connected: Vec<Connected>,
     sessions: u64,
     unsaved: bool,
@@ -87,6 +141,7 @@ impl Battery {
         Self {
             saved: Saved::load(),
             rows: Vec::new(),
+            scanned: false,
             connected: Vec::new(),
             sessions: 0,
             unsaved: false,
@@ -114,17 +169,43 @@ impl Battery {
                 None => self.connect(dongle),
             }
         }
+        for one in &self.connected {
+            let volume = one.dongle.endpoint.as_deref().and_then(audio::volume);
+            let known = self.saved.dongles.entry(one.dongle.usb_id.clone());
+            if let Some(volume) = volume {
+                let settings = &mut known.or_default().settings;
+                let before = settings.insert(WINDOWS_VOLUME, vec![volume]);
+                self.unsaved |= before != Some(vec![volume]);
+            }
+        }
         if std::mem::take(&mut self.unsaved) {
             self.saved.save();
+        }
+        if !std::mem::replace(&mut self.scanned, true) {
+            cx.notify();
         }
         self.refresh(cx);
     }
 
+    /// 보여 줄 카드 수. 처음 찾는 동안에는 전에 꽂혀 있던 만큼 자리를 잡아 둔다.
+    pub fn cards(&self) -> usize {
+        if self.scanned {
+            self.rows.len()
+        } else {
+            self.saved.dongles.len().clamp(1, 4)
+        }
+    }
+
     fn connect(&mut self, dongle: Dongle) {
+        // 처음 보는 동글은 기본 이름으로 시작한다
+        if self.saved.names_told && !self.saved.dongles.contains_key(&dongle.usb_id) {
+            let known = self.saved.dongles.entry(dongle.usb_id.clone());
+            known.or_default().name = Some(String::new());
+        }
         self.sessions += 1;
         let session = self.sessions;
         let messages = self.messages.clone();
-        monitor::spawn(dongle.hid_path.clone(), move |event| {
+        let changes = monitor::spawn(dongle.hid_path.clone(), move |event| {
             messages
                 .send_blocking(Message::Dongle(session, event))
                 .is_ok()
@@ -135,6 +216,11 @@ impl Battery {
             link: None,
             now: None,
             checked: false,
+            changes,
+            fresh: BTreeSet::new(),
+            sent: BTreeSet::new(),
+            refused: BTreeSet::new(),
+            full: None,
         });
     }
 
@@ -153,13 +239,27 @@ impl Battery {
             Event::Gone => {
                 self.connected.remove(at);
             }
-            Event::Silent => {
-                one.now = None;
-                one.checked = true;
+            // 답을 한 번 놓쳤을 뿐일 수 있어, 끊겼는지는 동글이 알려 주는 연결 상태로만 정한다
+            Event::Silent => one.checked = true,
+            // 다음에 연결될 때 다시 해 본다
+            Event::Refused(id) => {
+                one.refused.insert(id);
             }
-            Event::Reply(Reply::Color(color)) => {
-                known.color = Some(color);
+            Event::Reply(Reply::Model(model)) => {
+                known.color = model.color.or(known.color);
+                keep(&mut known.serials, model.serials);
                 self.unsaved = true;
+            }
+            Event::Reply(Reply::Firmware(versions)) => {
+                keep(&mut known.firmware, versions);
+                self.unsaved = true;
+            }
+            Event::Reply(Reply::Settings(values)) => {
+                one.fresh.extend(values.keys());
+                known.settings.extend(values);
+                one.apply(known);
+                self.unsaved = true;
+                cx.notify();
             }
             Event::Reply(Reply::Battery(levels)) => {
                 one.now = Some(levels);
@@ -171,6 +271,9 @@ impl Battery {
                 let before = one.link.replace(link).map(Link::any);
                 if !link.any() {
                     one.now = None;
+                    one.fresh.clear();
+                    one.sent.clear();
+                    one.refused.clear();
                     one.checked = true;
                 }
                 if before != Some(link.any()) {
@@ -200,32 +303,102 @@ impl Battery {
         }
     }
 
+    /// 안내를 확인하면 될 이름과 지금 Windows 이름(다를 때만). 앱에서 붙여 둔 이름은 그대로 살린다.
+    pub fn names_to_sync(&self) -> Vec<(Color, String, Option<String>)> {
+        let next = |(one, row): (&Connected, &Row)| {
+            let known = self.saved.dongles.get(&one.dongle.usb_id);
+            let name = known
+                .and_then(|k| k.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| row.original.clone());
+            let was = one.dongle.sound_name.clone().filter(|was| *was != name);
+            (row.color, name, was)
+        };
+        self.connected.iter().zip(&self.rows).map(next).collect()
+    }
+
+    /// 안내를 확인하면 기본 이름을 Windows 소리 장치에도 넣는다.
+    pub fn sync_names(&mut self, cx: &mut Context<Self>) {
+        self.saved.names_told = true;
+        for one in &self.connected {
+            let known = self.saved.dongles.entry(one.dongle.usb_id.clone());
+            known.or_default().name.get_or_insert_default();
+        }
+        self.saved.save();
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    /// 정해 둔 이름을 Windows 소리 장치에 넣는다. 장치가 꺼져 있으면 켜질 때까지 남겨 둔다.
+    fn name_sounds(&mut self) {
+        if !self.saved.names_told {
+            return;
+        }
+        let many = self.connected.len() > 1;
+        let originals = self.originals();
+        for (one, original) in self.connected.iter_mut().zip(originals) {
+            let Some(known) = self.saved.dongles.get_mut(&one.dongle.usb_id) else {
+                continue;
+            };
+            let Some(endpoint) = &one.dongle.endpoint else {
+                continue;
+            };
+            let name = match &known.name {
+                None => continue,
+                // 색을 알아야 제품 이름이 정해진다
+                Some(name) if name.is_empty() => {
+                    if many && known.color.or(known.chosen_color).is_none() {
+                        continue;
+                    }
+                    original
+                }
+                Some(name) => name.clone(),
+            };
+            if one.dongle.sound_name.as_ref() != Some(&name) {
+                if audio::rename(endpoint, &name).is_err() {
+                    continue;
+                }
+                one.dongle.sound_name = Some(name);
+            }
+            known.name = None;
+            self.unsaved = true;
+        }
+    }
+
+    /// 동글마다의 제품 이름. 번호가 이름 순서에 따라 바뀌지 않게 동글 ID 순서로 매긴다.
+    fn originals(&self) -> Vec<String> {
+        let mut order: Vec<usize> = (0..self.connected.len()).collect();
+        order.sort_by_key(|at| &self.connected[*at].dongle.usb_id);
+        let color_of = |at: &usize| {
+            let known = self.saved.dongles.get(&self.connected[*at].dongle.usb_id);
+            color(known.and_then(|k| k.color.or(k.chosen_color)))
+        };
+        let colors: Vec<Color> = order.iter().map(color_of).collect();
+        let mut named: Vec<_> = order.into_iter().zip(original_names(&colors)).collect();
+        named.sort();
+        named.into_iter().map(|(_, name)| name).collect()
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.name_sounds();
         let output = audio::default_output();
         self.connected.sort_by_key(|c| {
             let name = c.dongle.sound_name.clone();
             (name.is_none(), name, c.dongle.usb_id.clone())
         });
+        self.alert_when_full();
         let nothing = Known::default();
+        let known = |one: &Connected| {
+            let known = self.saved.dongles.get(&one.dongle.usb_id);
+            known.unwrap_or(&nothing)
+        };
         let rows: Vec<Row> = self
             .connected
             .iter()
-            .enumerate()
-            .map(|(i, one)| {
-                let known = self
-                    .saved
-                    .dongles
-                    .get(&one.dongle.usb_id)
-                    .unwrap_or(&nothing);
-                let same = |c: &&Connected| c.dongle.sound_name == one.dongle.sound_name;
-                let unique = self.connected.iter().filter(same).count() == 1;
-                let name = known
-                    .name
-                    .clone()
-                    .or(one.dongle.sound_name.clone().filter(|_| unique))
-                    .unwrap_or_else(|| format!("버즈 {}", i + 1));
+            .zip(self.originals())
+            .map(|(one, original)| {
                 let playing = output.is_some() && one.dongle.endpoint == output;
-                row(one, known, name, playing)
+                row(one, known(one), original, playing)
             })
             .collect();
         if rows != self.rows {
@@ -234,9 +407,19 @@ impl Battery {
         }
     }
 
+    /// 지금 쓰는 버즈의 색. 없으면 첫 버즈의 색
+    pub fn main_color(&self) -> Color {
+        let row = self.rows.iter().find(|r| r.linked).or(self.rows.first());
+        row.map_or(color(None), |r| r.color)
+    }
+
     pub fn tooltip(&self) -> String {
         let line = |row: &Row| {
-            let part = |c: &Cell| Some(format!("{} {}%", c.part, c.percent.filter(|_| c.live)?));
+            let part = |c: &Cell| {
+                let percent = c.percent.filter(|_| c.live || c.estimated)?;
+                let about = if c.estimated { "약 " } else { "" };
+                Some(format!("{} {about}{percent}%", c.part))
+            };
             let parts: Vec<String> = row
                 .buds
                 .iter()
@@ -291,16 +474,191 @@ impl Battery {
         }
     }
 
+    pub fn set_full_alert(&mut self, on: bool) {
+        self.saved.full_alert = on;
+        self.saved.save();
+    }
+
+    /// 케이스에 넣은 이어폰이 다 차는 순간에 한 번 알린다.
+    fn alert_when_full(&mut self) {
+        let now = unix_now();
+        for one in &mut self.connected {
+            let Some(known) = self.saved.dongles.get(&one.dongle.usb_id) else {
+                continue;
+            };
+            let full = docked_full(one.link, one.now, known, now);
+            if std::mem::replace(&mut one.full, full) == Some(false)
+                && full == Some(true)
+                && self.saved.full_alert
+            {
+                let row = self.rows.iter().find(|r| r.usb_id == one.dongle.usb_id);
+                let name = row.map_or("INZONE Buds", |r| &r.name);
+                let color = row.map_or("", |r| r.color.name);
+                let reported = one.now.is_some_and(|l| l.charging[0] || l.charging[1]);
+                let (what, text) = if reported {
+                    ("충전 완료", "이어폰 배터리가 100%입니다.")
+                } else {
+                    (
+                        "충전 완료 예상",
+                        "충전 시간으로 셈한 값입니다. 꺼내면 실제 값이 표시됩니다.",
+                    )
+                };
+                let _ = self.messages.try_send(Message::Notify {
+                    title: format!("{} {what}", format!("{name} {color}").trim()),
+                    text: text.into(),
+                });
+            }
+        }
+    }
+
+    /// `source`의 설정을 나머지 모두에 맞추면 무엇이 바뀌는지
+    pub fn plan(&self, source: &str) -> Plan {
+        let nothing = Known::default();
+        let known = |id: &str| self.saved.dongles.get(id).unwrap_or(&nothing);
+        let from = &known(source).settings;
+        let targets: Vec<&Row> = self.rows.iter().filter(|r| r.usb_id != source).collect();
+        let differences: Vec<Values> = targets
+            .iter()
+            .map(|r| settings::difference(from, &known(&r.usb_id).settings))
+            .collect();
+        let lines = settings::LINES
+            .iter()
+            .map(|line| {
+                let wanted = line.text(from);
+                let cells = targets.iter().zip(&differences).map(|(row, difference)| {
+                    let now = line.text(&known(&row.usb_id).settings);
+                    let changes = difference.contains_key(&line.id) && wanted != now;
+                    PlanCell { now, changes }
+                });
+                let targets: Vec<PlanCell> = cells.collect();
+                PlanLine {
+                    label: line.label,
+                    source: wanted,
+                    targets,
+                }
+            })
+            .collect();
+        let columns = self
+            .rows
+            .iter()
+            .filter(|r| r.usb_id == source)
+            .chain(targets.iter().copied())
+            .map(|r| Column {
+                usb_id: r.usb_id.clone(),
+                name: r.name.clone(),
+                linked: r.linked,
+            })
+            .collect();
+        Plan { columns, lines }
+    }
+
+    /// 연결된 버즈는 바로 바꾸고, 꺼져 있는 버즈는 다음에 연결될 때 바꾼다. `skipped`는 건드리지 않는다.
+    pub fn sync(&mut self, source: &str, skipped: &BTreeSet<String>, cx: &mut Context<Self>) {
+        let from = self
+            .saved
+            .dongles
+            .get(source)
+            .map(|known| known.settings.clone())
+            .unwrap_or_default();
+        for one in &mut self.connected {
+            if one.dongle.usb_id != source && skipped.contains(&one.dongle.usb_id) {
+                continue;
+            }
+            let known = self
+                .saved
+                .dongles
+                .entry(one.dongle.usb_id.clone())
+                .or_default();
+            known.pending.clear();
+            one.sent.clear();
+            one.refused.clear();
+            if one.dongle.usb_id == source {
+                continue;
+            }
+            known.pending = settings::difference(&from, &known.settings);
+            if let Some(volume) = known.pending.remove(&WINDOWS_VOLUME)
+                && let Some(endpoint) = &one.dongle.endpoint
+                && audio::set_volume(endpoint, volume[0]).is_ok()
+            {
+                known.settings.insert(WINDOWS_VOLUME, volume);
+            }
+            one.apply(known);
+        }
+        self.saved.save();
+        self.refresh(cx);
+    }
+
+    /// 기다리는 변경까지 넣은 설정. 고칠 때는 이 값을 보여 준다.
+    pub fn values(&self, usb_id: &str) -> Values {
+        let Some(known) = self.saved.dongles.get(usb_id) else {
+            return Values::new();
+        };
+        let mut values = known.settings.clone();
+        values.extend(known.pending.clone());
+        values
+    }
+
+    /// 바꾸기로 했지만 아직 버즈에 쓰지 못한 설정이면, 버즈가 거절했는지를 준다.
+    pub fn unwritten(&self, usb_id: &str, id: u8) -> Option<bool> {
+        let known = self.saved.dongles.get(usb_id)?;
+        known.pending.contains_key(&id).then(|| {
+            let mut connected = self.connected.iter();
+            connected.any(|c| c.dongle.usb_id == usb_id && c.refused.contains(&id))
+        })
+    }
+
+    /// 설정 하나를 바꾼다. 꺼져 있는 버즈는 다음에 연결될 때 바뀐다.
+    pub fn change(&mut self, usb_id: &str, id: u8, value: Vec<u8>, cx: &mut Context<Self>) {
+        let mut connected = self.connected.iter_mut();
+        let Some(one) = connected.find(|c| c.dongle.usb_id == usb_id) else {
+            return;
+        };
+        let known = self.saved.dongles.entry(usb_id.to_owned()).or_default();
+        if id == WINDOWS_VOLUME {
+            if let Some(endpoint) = &one.dongle.endpoint
+                && audio::set_volume(endpoint, value[0]).is_ok()
+            {
+                known.settings.insert(id, value);
+            }
+        } else {
+            known.pending.insert(id, value);
+            one.sent.remove(&id);
+            one.refused.remove(&id);
+            one.apply(known);
+        }
+        self.unsaved = true;
+        self.refresh(cx);
+        // 줄 내용은 그대로여도 고치는 화면은 새 값을 보여야 한다
+        cx.notify();
+    }
+
+    /// `None`이면 이어폰이 알려 준 색으로 되돌린다.
+    pub fn recolor(&mut self, usb_id: &str, color: Option<u8>, cx: &mut Context<Self>) {
+        let known = self.saved.dongles.entry(usb_id.to_owned()).or_default();
+        known.chosen_color = color;
+        self.saved.save();
+        self.refresh(cx);
+    }
+
+    /// 아직 쓰지 않은 동기화를 그만둔다.
+    pub fn cancel_sync(&mut self, cx: &mut Context<Self>) {
+        for known in self.saved.dongles.values_mut() {
+            known.pending.clear();
+        }
+        self.saved.save();
+        self.refresh(cx);
+    }
+
     pub fn set_auto_switch(&mut self, on: bool) {
         self.saved.auto_switch = on;
         self.saved.save();
     }
 
-    /// 빈 이름이면 소리 장치 이름으로 되돌린다.
+    /// Windows 소리 장치 이름까지 바꾼다. 비우면 제품 이름으로 돌아간다.
     pub fn rename(&mut self, usb_id: &str, name: &str, cx: &mut Context<Self>) {
         let name: String = name.trim().chars().take(40).collect();
         let known = self.saved.dongles.entry(usb_id.to_owned()).or_default();
-        known.name = (!name.is_empty()).then_some(name);
+        known.name = Some(name);
         self.saved.save();
         self.refresh(cx);
     }
@@ -310,6 +668,57 @@ impl Battery {
         self.unsaved |= self.saved.position != to;
         self.saved.position = to;
     }
+}
+
+impl Connected {
+    /// 기다리던 설정 가운데 이번 연결에서 지금 값을 읽은 것만 견주어, 다르면 바꾸고 같으면 지운다.
+    fn apply(&mut self, known: &mut Known) {
+        let left = settings::remaining(&known.pending, &known.settings);
+        let fresh = &self.fresh;
+        known
+            .pending
+            .retain(|id, _| !fresh.contains(id) || left.contains_key(id));
+        let ready: Values = left
+            .into_iter()
+            .filter(|(id, _)| self.fresh.contains(id) && self.sent.insert(*id))
+            .collect();
+        if !ready.is_empty() {
+            let _ = self.changes.send(ready);
+        }
+    }
+}
+
+/// 새로 읽지 못한 칸은 전에 알던 값을 둔다.
+fn keep(known: &mut [Option<String>; 3], new: [Option<String>; 3]) {
+    for (old, new) in known.iter_mut().zip(new) {
+        if new.is_some() {
+            *old = new;
+        }
+    }
+}
+
+/// 이어폰이 무선으로 답하지 않는 쪽
+fn away(link: Option<Link>) -> [bool; 2] {
+    [
+        link.is_some_and(|l| !l.left),
+        link.is_some_and(|l| !l.right),
+    ]
+}
+
+/// 케이스에 있는(충전 중이거나 꺼진) 이어폰이 모두 찼는지
+fn docked_full(link: Option<Link>, now: Option<Levels>, known: &Known, at: i64) -> Option<bool> {
+    let levels = now.unwrap_or_default();
+    let away = away(link);
+    let docked = [0, 1].into_iter().filter_map(|i| {
+        if levels.charging[i] {
+            levels.percent[i]
+        } else if away[i] {
+            Some(known.drains[i].estimate(known.last[i]?, at))
+        } else {
+            None
+        }
+    });
+    docked.min().map(|lowest| lowest == 100)
 }
 
 fn remember(known: &mut Known, levels: Levels) {
@@ -325,70 +734,225 @@ fn remember(known: &mut Known, levels: Levels) {
     }
 }
 
-fn row(one: &Connected, known: &Known, name: String, playing: bool) -> Row {
+/// 제품 이름. 여러 대면 모델 색을, 색까지 같거나 모르면 번호를 붙인다.
+fn original_names(colors: &[Color]) -> Vec<String> {
+    let name = |(i, color): (usize, &Color)| {
+        let mut name = String::from("INZONE Buds");
+        if colors.len() == 1 {
+            return name;
+        }
+        if color.id != Color::UNKNOWN {
+            name = format!("{name} {}", color.name);
+        }
+        let like = |all: &[Color]| all.iter().filter(|c| c.id == color.id).count();
+        if like(colors) > 1 {
+            name = format!("{name} {}", like(&colors[..i]) + 1);
+        }
+        name
+    };
+    colors.iter().enumerate().map(name).collect()
+}
+
+fn row(one: &Connected, known: &Known, original: String, playing: bool) -> Row {
     let seen = known.last.iter().flatten().map(|r| r.at).max();
-    let status = match (one.checked, one.now, seen) {
-        (false, _, _) => "확인 중".into(),
-        (true, Some(_), _) if playing => "소리 출력 중".into(),
-        (true, Some(_), _) => "연결됨".into(),
-        (true, None, Some(at)) => format!("연결 안 됨, {} 값", clock(at)),
-        (true, None, None) => "연결 안 됨".into(),
+    let mut status = match (one.checked, one.now) {
+        (false, _) => "확인 중".into(),
+        (true, Some(_)) if playing => "소리 출력 중".into(),
+        (true, Some(_)) => "연결됨".into(),
+        (true, None) => "연결 안 됨".into(),
     };
     let now = one.now.unwrap_or_default();
-    let away = [
-        one.link.is_some_and(|l| !l.left),
-        one.link.is_some_and(|l| !l.right),
-        false,
-    ];
+    if !known.pending.is_empty() {
+        status = if !one.link.is_some_and(Link::any) {
+            "연결되면 설정 바뀜".into()
+        } else if one.refused.is_empty() {
+            "설정 바꾸는 중".into()
+        } else {
+            "설정 일부를 바꾸지 못함".into()
+        };
+    }
+    let away = away(one.link);
+    let at = unix_now();
     let [left, right, case] = [0, 1, 2].map(|i| {
         let (live, charging) = (now.percent[i].is_some(), now.charging[i]);
+        let last = known.last[i];
+        // 케이스에 넣은 것과 전원이 꺼진 것은 구분되지 않는다
+        let guess = (i < 2 && away[i] && !live)
+            .then(|| last.map(|last| known.drains[i].estimate(last, at)))
+            .flatten();
         let note = if charging {
             "충전 중".into()
+        } else if !one.checked && !live {
+            "확인 중".into()
+        } else if guess.is_some() {
+            "충전 예상".into()
         } else if i < 2 && away[i] {
-            // 케이스에 넣은 것과 전원이 꺼진 것은 구분되지 않는다
-            let last = known.last[i];
-            match last.and_then(|last| known.drains[i].estimate(last, unix_now())) {
-                Some(percent) => format!("충전했다면 약 {percent}%"),
-                None => "꺼짐 또는 케이스 안".into(),
-            }
+            "꺼짐".into()
         } else if i < 2 && live {
-            let drain = &known.drains[i];
-            match (drain.per_hour(), drain.charged) {
-                (Some(rate), _) => format!("시간당 {rate:.1}%"),
-                (None, Some(c)) => format!("{}분 동안 +{}% 충전", c.seconds / 60, c.gained),
-                (None, None) => "소모 측정 중".into(),
+            let rate = known.drains[i].per_hour().filter(|rate| *rate > 0.0);
+            match (rate, now.percent[i]) {
+                (Some(rate), Some(left)) => format!("{} 남음", hours(f64::from(left) / rate)),
+                _ => "소모 측정 중".into(),
             }
         } else {
             String::new()
         };
         Cell {
             part: ["왼쪽", "오른쪽", "케이스"][i],
-            percent: now.percent[i].or(known.last[i].map(|r| r.percent)),
+            percent: now.percent[i].or(guess).or(last.map(|r| r.percent)),
+            estimated: guess.is_some(),
             live,
             charging,
             note,
         }
     });
-    let color = known.color.and_then(color);
     Row {
         usb_id: one.dongle.usb_id.clone(),
-        name,
-        color,
+        name: match &known.name {
+            Some(name) if !name.is_empty() => Some(name.clone()),
+            None => one.dongle.sound_name.clone(),
+            Some(_) => None,
+        }
+        .unwrap_or_else(|| original.clone()),
+        original,
+        color: color(known.chosen_color.or(known.color)),
+        color_chosen: known.chosen_color.is_some(),
         status,
         buds: [left, right],
         case,
+        details: details(one, known, now, seen),
+        linked: one.link.is_some_and(Link::any),
+        waiting: !one.checked,
+        pending: known.pending.len(),
     }
 }
 
-/// 소니 헤드폰이 공통으로 쓰는 색 번호. INZONE Hub도 12를 주황(Fnatic)으로 다룬다.
-fn color(id: u8) -> Option<(&'static str, u32)> {
-    match id {
-        1 => Some(("블랙", 0x2B2B2E)),
-        2 => Some(("화이트", 0xF4F4F2)),
-        12 => Some(("오렌지", 0xFF6A13)),
-        14 => Some(("퍼플", 0x8E6BD8)),
-        _ => None,
+/// 설정이 아닌 나머지 정보 전부. 읽지 못한 줄은 뺀다.
+fn details(
+    one: &Connected,
+    known: &Known,
+    now: Levels,
+    seen: Option<i64>,
+) -> Vec<(&'static str, String)> {
+    let mut found = Vec::new();
+    for (i, label) in ["왼쪽 배터리", "오른쪽 배터리"].into_iter().enumerate() {
+        let drain = &known.drains[i];
+        let mut facts = Vec::new();
+        if let (None, Some(last)) = (now.percent[i], known.last[i]) {
+            facts.push(format!("마지막 {}% ({})", last.percent, clock(last.at)));
+        }
+        if let Some(rate) = drain.per_hour() {
+            facts.push(format!("시간당 {rate:.1}% 소모"));
+        }
+        if let Some(charge) = drain.charged {
+            let minutes = charge.seconds / 60;
+            facts.push(format!("{minutes}분 동안 {}% 충전", charge.gained));
+        }
+        if facts.is_empty() {
+            facts.push("소모 측정 중".into());
+        }
+        found.push((label, facts.join(", ")));
     }
+    let link = match one.link {
+        Some(link) => match (link.left, link.right) {
+            (true, true) => "양쪽",
+            (true, false) => "왼쪽만",
+            (false, true) => "오른쪽만",
+            (false, false) => "없음",
+        },
+        None => "확인 중",
+    };
+    found.push(("연결된 이어폰", link.into()));
+    if let Some(route) = known.settings.get(&settings::DESTINATION) {
+        let route = if route == &[0] {
+            "USB 동글"
+        } else {
+            "블루투스"
+        };
+        found.push(("연결 방식", route.into()));
+    }
+    if let Some(seen) = seen {
+        found.push(("마지막 확인", clock(seen)));
+    }
+    if settings::volume_muted(&known.settings) {
+        found.push(("버즈 소리", "음소거".into()));
+    }
+    let speaker = match (&one.dongle.sound_name, &one.dongle.endpoint) {
+        (_, Some(_)) => "켜짐",
+        (Some(_), None) => "꺼 둠",
+        (None, None) => "없음",
+    };
+    found.push(("Windows 소리 장치", speaker.into()));
+    if let Some(color) = known.color {
+        let name = COLORS.iter().find(|c| c.id == color).map(|c| c.name);
+        let name = name.map_or_else(|| format!("모르는 색 ({color})"), str::to_owned);
+        found.push(("이어폰이 알려 준 색", name));
+    }
+    found.extend(versions(&known.firmware).map(|v| ("펌웨어", v)));
+    found.extend(parts(&known.serials).map(|v| ("일련번호", v)));
+    found.push(("모델", "INZONE Buds (WF-G700N)".into()));
+    found
+}
+
+/// 셋이 같으면 하나만 적는다.
+fn versions(all: &[Option<String>; 3]) -> Option<String> {
+    match all {
+        [Some(left), Some(right), Some(dongle)] if left == right && right == dongle => {
+            Some(left.clone())
+        }
+        _ => parts(all),
+    }
+}
+
+fn parts(all: &[Option<String>; 3]) -> Option<String> {
+    let named = ["왼쪽", "오른쪽", "동글"].into_iter().zip(all);
+    let found: Vec<String> = named
+        .filter_map(|(part, text)| Some(format!("{part} {}", text.as_ref()?)))
+        .collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+fn hours(hours: f64) -> String {
+    if hours < 1.0 {
+        format!("{:.0}분", hours * 60.0)
+    } else {
+        format!("{hours:.0}시간")
+    }
+}
+
+/// 버즈 그림의 밝은 곳, 몸체, 어두운 곳 색
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub id: u8,
+    pub name: &'static str,
+    pub shades: [u32; 3],
+}
+
+impl Color {
+    /// 색을 못 읽었거나 모르는 번호. 선으로만 그린다.
+    pub const UNKNOWN: u8 = 0;
+}
+
+/// 앞의 넷은 소니 헤드폰이 공통으로 쓰는 색 번호다(INZONE Hub도 12를 주황으로 다룬다).
+/// 200번대는 직접 고르는 색으로 여기서 붙인 번호다.
+pub const COLORS: [Color; 8] = [
+    color_of(2, "화이트", [0xFFFFFF, 0xECEEF1, 0xC3C7CE]),
+    color_of(1, "블랙", [0x5A5C62, 0x2B2C30, 0x131416]),
+    color_of(14, "퍼플", [0xB79BF2, 0x7D56CF, 0x4A2C93]),
+    color_of(12, "오렌지", [0xFFB27A, 0xFF6A13, 0xB74200]),
+    color_of(200, "레드", [0xF49A9A, 0xD93A3A, 0x8E1717]),
+    color_of(201, "핑크", [0xFFD0E0, 0xF08DB2, 0xB6557C]),
+    color_of(202, "블루", [0x9CC4FF, 0x3F7FE0, 0x1C4796]),
+    color_of(203, "그린", [0xA6E3BE, 0x3FA870, 0x1C6240]),
+];
+
+const fn color_of(id: u8, name: &'static str, shades: [u32; 3]) -> Color {
+    Color { id, name, shades }
+}
+
+fn color(id: Option<u8>) -> Color {
+    let known = COLORS.into_iter().find(|c| Some(c.id) == id);
+    known.unwrap_or(color_of(Color::UNKNOWN, "", [0xFFFFFF; 3]))
 }
 
 fn unix_now() -> i64 {
@@ -446,6 +1010,11 @@ mod tests {
             link,
             now,
             checked: true,
+            changes: mpsc::channel().0,
+            fresh: BTreeSet::new(),
+            sent: BTreeSet::new(),
+            refused: BTreeSet::new(),
+            full: None,
         }
     }
 
@@ -473,7 +1042,8 @@ mod tests {
         assert_eq!(row.status, "소리 출력 중");
         assert_eq!((row.buds[0].percent, row.buds[0].live), (Some(79), true));
         assert_eq!((row.buds[1].percent, row.buds[1].live), (Some(70), false));
-        assert_eq!(row.buds[1].note, "꺼짐 또는 케이스 안");
+        assert!(row.buds[1].estimated && !row.buds[0].estimated);
+        assert_eq!(row.buds[1].note, "충전 예상");
     }
 
     #[test]
@@ -490,5 +1060,81 @@ mod tests {
         );
         assert!(row.case.charging);
         assert_eq!(row.buds.map(|c| c.note), ["충전 중", "소모 측정 중"]);
+    }
+
+    #[test]
+    fn applies_waiting_settings_once_after_reading() {
+        let (changes, sent) = mpsc::channel();
+        let mut buds = one((true, true), None);
+        buds.changes = changes;
+        let mut known = Known {
+            pending: Values::from([(0x84, vec![1]), (0x83, vec![0]), (0x22, vec![50])]),
+            ..Default::default()
+        };
+        // 이번 연결에서 읽기 전에는 보내지 않는다
+        buds.apply(&mut known);
+        assert!(sent.try_recv().is_err());
+        // 이미 같은 것은 지우고 다른 것만 한 번 보낸다
+        known.settings = Values::from([(0x84, vec![0]), (0x83, vec![0])]);
+        buds.fresh.extend([0x84, 0x83]);
+        buds.apply(&mut known);
+        buds.apply(&mut known);
+        assert_eq!(
+            sent.try_iter().collect::<Vec<_>>(),
+            [Values::from([(0x84, vec![1])])]
+        );
+        assert_eq!(
+            known.pending.keys().copied().collect::<Vec<_>>(),
+            [0x22, 0x84]
+        );
+        // 바뀐 것을 확인하면 끝난다
+        known.settings.insert(0x84, vec![1]);
+        buds.apply(&mut known);
+        assert_eq!(known.pending.keys().copied().collect::<Vec<_>>(), [0x22]);
+    }
+
+    #[test]
+    fn knows_when_docked_buds_are_full() {
+        let link = |left, right| Some(Link { left, right });
+        let mut known = Known::default();
+        assert_eq!(docked_full(link(false, false), None, &known, 0), None);
+        known.last = [90, 80, 50].map(|percent| Some(Reading { percent, at: 0 }));
+        // 분당 0.83%: 왼쪽은 12분, 오른쪽은 24분
+        assert_eq!(
+            docked_full(link(false, false), None, &known, 15 * 60),
+            Some(false)
+        );
+        assert_eq!(
+            docked_full(link(false, true), None, &known, 15 * 60),
+            Some(true)
+        );
+        assert_eq!(
+            docked_full(link(false, false), None, &known, 25 * 60),
+            Some(true)
+        );
+        assert_eq!(docked_full(link(true, true), None, &known, 25 * 60), None);
+        let live = Levels {
+            percent: [Some(100), Some(99), None],
+            charging: [true, true, false],
+        };
+        assert_eq!(
+            docked_full(link(true, true), Some(live), &known, 0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn original_names_tell_buds_apart() {
+        let (purple, white) = (COLORS[2], COLORS[0]);
+        let color_of = |c: Color| format!("INZONE Buds {}", c.name);
+        assert_eq!(original_names(&[purple]), ["INZONE Buds"]);
+        assert_eq!(
+            original_names(&[purple, white]),
+            [color_of(purple), color_of(white)]
+        );
+        assert_eq!(
+            original_names(&[color(None), purple, color(None)]),
+            ["INZONE Buds 1", &color_of(purple), "INZONE Buds 2"]
+        );
     }
 }

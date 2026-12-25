@@ -1,6 +1,7 @@
 //! 실행 파일 옆 settings.json에 남기는 설정과 마지막 값
 
 use crate::drain::{Drain, Reading};
+use crate::settings::Values;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,7 +13,17 @@ pub struct Known {
     pub last: [Option<Reading>; 3],
     pub drains: [Drain; 2],
     pub color: Option<u8>,
-    /// 사용자가 직접 붙인 이름. 없으면 Windows 소리 장치 이름을 쓴다.
+    /// 사용자가 직접 고른 색. 없으면 이어폰이 알려 준 색을 쓴다.
+    pub chosen_color: Option<u8>,
+    /// 왼쪽, 오른쪽, 동글의 일련번호와 펌웨어 버전
+    pub serials: [Option<String>; 3],
+    pub firmware: [Option<String>; 3],
+    /// 마지막으로 읽은 설정
+    pub settings: Values,
+    /// 다음에 연결되면 써 넣을 설정
+    pub pending: Values,
+    /// Windows 소리 장치에 아직 넣지 못한 이름. 비어 있으면 제품 이름을 뜻한다.
+    /// 넣고 나면 지우고 Windows 이름을 그대로 쓴다.
     pub name: Option<String>,
 }
 
@@ -22,6 +33,9 @@ pub struct Saved {
     pub position: Option<(f32, f32)>,
     pub auto_switch: bool,
     pub on_top: bool,
+    pub full_alert: bool,
+    /// 이름이 Windows와 동기화된다는 안내를 확인했는지. 그 전에는 Windows 이름을 바꾸지 않는다.
+    pub names_told: bool,
     pub dongles: BTreeMap<String, Known>,
 }
 
@@ -31,6 +45,8 @@ impl Default for Saved {
             position: None,
             auto_switch: true,
             on_top: true,
+            full_alert: true,
+            names_told: false,
             dongles: BTreeMap::new(),
         }
     }

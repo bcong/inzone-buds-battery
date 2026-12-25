@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 const GAP: i64 = 4 * 60;
 const WINDOW: i64 = 90 * 60;
 const SHORTEST: i64 = 5 * 60;
+/// 재기 전에 쓰는 분당 충전 퍼센트. 소니 설명서의 "양쪽 완전 충전 약 2시간"에서 왔다.
+const USUAL_CHARGE: f32 = 100.0 / 120.0;
 /// 이보다 오래 끊겨 있었으면 그 사이 다른 곳에서 썼을 수 있어 속도로 쓰지 않는다
 const LONGEST_CHARGE: i64 = 2 * 60 * 60;
 
@@ -78,10 +80,11 @@ impl Drain {
         }
     }
 
-    /// 케이스에 넣은 뒤 지금쯤의 퍼센트. 충전 속도를 잰 적이 없으면 `None`.
-    pub fn estimate(&self, last: Reading, now: i64) -> Option<u8> {
+    /// 케이스에 넣은 뒤 지금쯤의 퍼센트
+    pub fn estimate(&self, last: Reading, now: i64) -> u8 {
         let minutes = (now - last.at).max(0) as f32 / 60.0;
-        Some((f32::from(last.percent) + self.charge_rate? * minutes).min(100.0) as u8)
+        let rate = self.charge_rate.unwrap_or(USUAL_CHARGE);
+        (f32::from(last.percent) + rate * minutes).min(100.0) as u8
     }
 
     /// 시간당 퍼센트. 아직 두 번 떨어지지 않았으면 `None`.
@@ -142,7 +145,8 @@ mod tests {
         };
         let mut d = Drain::default();
         d.add(None, at(40, 0));
-        assert_eq!(d.estimate(at(40, 0), 600), None);
+        // 재기 전에는 12분에 10%
+        assert_eq!(d.estimate(at(40, 0), 12 * 60), 50);
         // 10분 뒤 30% 올라 돌아왔다 = 분당 3%
         d.add(Some(at(40, 0)), at(70, 10));
         assert_eq!(
@@ -152,12 +156,12 @@ mod tests {
                 seconds: 600
             })
         );
-        assert_eq!(d.estimate(at(50, 20), 25 * 60), Some(65));
-        assert_eq!(d.estimate(at(50, 20), 90 * 60), Some(100));
+        assert_eq!(d.estimate(at(50, 20), 25 * 60), 65);
+        assert_eq!(d.estimate(at(50, 20), 90 * 60), 100);
         // 다시 쓰면 충전 표시는 사라지고 속도는 남는다
         d.add(Some(at(70, 10)), at(69, 15));
         assert_eq!(d.charged, None);
-        assert!(d.estimate(at(50, 20), 25 * 60).is_some());
+        assert_eq!(d.estimate(at(50, 20), 25 * 60), 65);
     }
 
     #[test]
@@ -171,6 +175,6 @@ mod tests {
             },
         );
         assert!(d.charged.is_some());
-        assert_eq!(d.estimate(Reading { percent: 50, at: 0 }, 600), None);
+        assert_eq!(d.estimate(Reading { percent: 50, at: 0 }, 720), 60);
     }
 }

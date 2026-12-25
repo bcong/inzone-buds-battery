@@ -1,12 +1,19 @@
 //! 작업 표시줄 아이콘과 메뉴
 
-use crate::app::{MenuAction, Message};
+use crate::app::{Color, MenuAction, Message};
 use crate::store::Saved;
 use anyhow::{Context as _, Result};
 use async_channel::Sender;
+use gpui_kit::App;
+use std::cell::Cell;
 use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::{
+    NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "InzoneBattery";
@@ -17,8 +24,11 @@ pub struct Tray {
     toggle: MenuItem,
     on_top: CheckMenuItem,
     auto_switch: CheckMenuItem,
+    full_alert: CheckMenuItem,
     autostart: CheckMenuItem,
     quit: MenuItem,
+    /// 지금 아이콘의 색 번호
+    color: Cell<u8>,
 }
 
 impl Tray {
@@ -27,6 +37,8 @@ impl Tray {
         saved: &Saved,
         messages: Sender<Message>,
         clicks: Sender<MenuEvent>,
+        color: Color,
+        cx: &App,
     ) -> Result<Self> {
         let toggle = MenuItem::new("배터리 창 보이기/숨기기", true, None);
         let on_top = CheckMenuItem::new("항상 위에 표시", true, saved.on_top, None);
@@ -36,6 +48,7 @@ impl Tray {
             saved.auto_switch,
             None,
         );
+        let full_alert = CheckMenuItem::new("충전 완료 알림", true, saved.full_alert, None);
         let autostart = CheckMenuItem::new("Windows 시작 시 실행", true, autostarts(), None);
         let quit = MenuItem::new("종료", true, None);
         let menu = Menu::new();
@@ -43,6 +56,7 @@ impl Tray {
             &toggle,
             &on_top,
             &auto_switch,
+            &full_alert,
             &autostart,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -61,7 +75,7 @@ impl Tray {
             }
         }));
         let icon = TrayIconBuilder::new()
-            .with_icon(picture()?)
+            .with_icon(picture(color, cx)?)
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .build()?;
@@ -71,8 +85,10 @@ impl Tray {
             toggle,
             on_top,
             auto_switch,
+            full_alert,
             autostart,
             quit,
+            color: Cell::new(color.id),
         })
     }
 
@@ -80,6 +96,8 @@ impl Tray {
         let id = event.id();
         if id == self.toggle.id() {
             Some(MenuAction::Toggle)
+        } else if id == self.full_alert.id() {
+            Some(MenuAction::FullAlert(self.full_alert.is_checked()))
         } else if id == self.on_top.id() {
             Some(MenuAction::OnTop(self.on_top.is_checked()))
         } else if id == self.auto_switch.id() {
@@ -91,15 +109,48 @@ impl Tray {
         }
     }
 
+    /// 지금 쓰는 버즈의 색으로 아이콘을 다시 그린다.
+    pub fn set_color(&self, color: Color, cx: &App) {
+        if self.color.replace(color.id) != color.id
+            && let Ok(icon) = picture(color, cx)
+        {
+            let _ = self.icon.set_icon(Some(icon));
+        }
+    }
+
     pub fn set_tooltip(&self, text: &str) {
         let text: String = text.chars().take(120).collect();
         let _ = self.icon.set_tooltip(Some(text));
     }
 
-    pub fn set_autostart(&self, on: bool) {
-        // 실패하면 체크를 실제 상태로 되돌린다
-        let _ = write_autostart(on);
+    /// 창에서 바꾼 옵션을 메뉴의 체크에도 맞춘다.
+    pub fn show_state(&self, saved: &Saved) {
+        self.on_top.set_checked(saved.on_top);
+        self.auto_switch.set_checked(saved.auto_switch);
+        self.full_alert.set_checked(saved.full_alert);
         self.autostart.set_checked(autostarts());
+    }
+
+    /// Windows 알림을 띄운다. 알림을 꺼 둔 PC에서는 조용히 지나간다.
+    pub fn notify(&self, title: &str, text: &str) {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(self.icon.window_handle()),
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        copy_text(&mut data.szInfoTitle, title);
+        copy_text(&mut data.szInfo, text);
+        // tray-icon은 아이콘 번호를 알려 주지 않지만 1부터 차례로 매기고, 이 창의 아이콘은 하나뿐이다
+        let shown = (1..=8).any(|id| {
+            data.uID = id;
+            // SAFETY: 이 아이콘이 가진 살아 있는 창이고, 구조체는 호출 동안 살아 있다.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+        });
+        if !shown {
+            eprintln!("알림을 띄우지 못했습니다: {title}");
+        }
     }
 
     /// 마우스 자리에 메뉴를 띄운다. 닫힐 때까지 돌아오지 않는다.
@@ -112,13 +163,21 @@ impl Tray {
     }
 }
 
-fn autostarts() -> bool {
+/// 넘치면 자르고 끝은 늘 0으로 둔다.
+fn copy_text(to: &mut [u16], text: &str) {
+    let room = to.len() - 1;
+    for (slot, unit) in to[..room].iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+pub fn autostarts() -> bool {
     windows_registry::CURRENT_USER
         .open(RUN_KEY)
         .is_ok_and(|key| key.get_string(RUN_NAME).is_ok())
 }
 
-fn write_autostart(on: bool) -> Result<()> {
+pub fn write_autostart(on: bool) -> Result<()> {
     let key = windows_registry::CURRENT_USER.create(RUN_KEY)?;
     if on {
         let exe = std::env::current_exe()?;
@@ -131,19 +190,10 @@ fn write_autostart(on: bool) -> Result<()> {
 }
 
 /// 나란한 배터리 두 개
-fn picture() -> Result<Icon> {
-    const SIDE: usize = 32;
-    let mut pixels = vec![0; SIDE * SIDE * 4];
-    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = (i % SIDE, i / SIDE);
-        let inside = [3, 18].into_iter().any(|left| {
-            let body = (left..left + 11).contains(&x) && (6..30).contains(&y);
-            let tip = (left + 3..left + 8).contains(&x) && (2..6).contains(&y);
-            body || tip
-        });
-        if inside {
-            pixel.copy_from_slice(&[76, 201, 133, 255]);
-        }
-    }
-    Ok(Icon::from_rgba(pixels, SIDE as u32, SIDE as u32)?)
+fn picture(color: Color, cx: &App) -> Result<Icon> {
+    // SAFETY: 화면 설정을 읽기만 한다.
+    let side = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+    let (pixels, side) =
+        crate::view::app_icon(color, side, cx).context("아이콘을 그리지 못했습니다")?;
+    Ok(Icon::from_rgba(pixels, side, side)?)
 }
