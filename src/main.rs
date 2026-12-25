@@ -5,11 +5,13 @@
 
 mod app;
 mod audio;
+mod deck;
 mod dongles;
 mod drain;
 mod monitor;
 mod protocol;
 mod settings;
+mod shortcuts;
 mod store;
 mod tray;
 mod update;
@@ -101,6 +103,10 @@ fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App
         Message::Toggle | Message::Menu(MenuAction::Toggle) => battery.toggle(cx),
         Message::Show => battery.show(cx),
         Message::Update(update) => battery.updated(update, cx),
+        Message::Shortcut(id) => battery.shortcut(id, cx),
+        Message::Deck(request, reply) => {
+            let _ = reply.try_send(battery.deck(&request, cx));
+        }
         Message::UpdateNow => battery.update_now(cx),
         Message::UpdateDue => battery.update_due(cx),
         Message::Notify { title, text } => tray.notify(&title, &text),

@@ -17,3 +17,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npx --yes @elgato/cli@1.10.8 validate streamdeck/com.bcong.inzone-desk.sdPlugin --no-update-check

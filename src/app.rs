@@ -1,11 +1,13 @@
 //! 동글들의 현재 상태를 모아 화면에 보일 줄을 만들고, 연결된 버즈로 소리를 돌리고, 설정을 맞춘다.
 
 use crate::audio;
+use crate::deck;
 use crate::dongles::{self, Dongle};
 use crate::drain::Reading;
 use crate::monitor::{self, Event};
 use crate::protocol::{Levels, Link, Reply};
 use crate::settings::{self, Values, WINDOWS_VOLUME};
+use crate::shortcuts::{self, Action, Shortcuts};
 use crate::store::{Known, Saved};
 use crate::update::{self, Release, Update};
 use crate::view::{self, View};
@@ -13,7 +15,7 @@ use async_channel::Sender;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
@@ -35,6 +37,10 @@ pub enum Message {
         title: String,
         text: String,
     },
+    /// 단축키를 눌렀다
+    Shortcut(u32),
+    /// Stream Deck 플러그인이 묻거나 시킨 일. 답은 바로 보낸다.
+    Deck(deck::Request, mpsc::SyncSender<deck::State>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +135,11 @@ pub struct Battery {
     pub update: Update,
     /// 받고 나면 바로 다시 켤지. 단추로 시작한 업데이트만 그렇다.
     restart: bool,
+    pub shortcuts: Shortcuts,
+    /// 새 키를 기다리는 단축키와, 방금 누른 키를 쓸 수 없는 이유
+    pub recording: Option<(Action, Option<String>)>,
+    /// Stream Deck 플러그인이 마지막으로 물어본 때
+    deck_seen: Option<Instant>,
     connected: Vec<Connected>,
     sessions: u64,
     unsaved: bool,
@@ -158,12 +169,19 @@ impl Battery {
                 }
             });
         }
+        deck::listen(messages.clone());
+        let saved = Saved::load();
+        let mut shortcuts = Shortcuts::new(messages.clone());
+        shortcuts.start(&saved.shortcuts);
         Self {
-            saved: Saved::load(),
+            saved,
             rows: Vec::new(),
             scanned: false,
             update: Update::Idle,
             restart: false,
+            shortcuts,
+            recording: None,
+            deck_seen: None,
             connected: Vec::new(),
             sessions: 0,
             unsaved: false,
@@ -314,15 +332,17 @@ impl Battery {
         let Some(changed) = endpoint.filter(|_| self.saved.auto_switch && !waiting) else {
             return;
         };
-        let buds: BTreeMap<String, bool> = self
-            .connected
-            .iter()
-            .filter_map(|c| Some((c.dongle.endpoint.clone()?, c.link.is_some_and(Link::any))))
-            .collect();
+        let buds = self.outputs();
         let current = audio::default_output();
         if let Some(target) = audio::target(&changed, before, now, &buds, current.as_deref()) {
             let _ = audio::switch_to(&target, &buds);
         }
+    }
+
+    /// 버즈의 출력 장치마다 지금 연결돼 있는지
+    fn outputs(&self) -> BTreeMap<String, bool> {
+        let one = |c: &Connected| Some((c.dongle.endpoint.clone()?, c.linked()));
+        self.connected.iter().filter_map(one).collect()
     }
 
     /// 안내를 확인하면 될 이름과 지금 Windows 이름(다를 때만). 앱에서 붙여 둔 이름은 그대로 살린다.
@@ -353,7 +373,7 @@ impl Battery {
 
     /// 정해 둔 이름을 Windows 소리 장치에 넣는다. 장치가 꺼져 있으면 켜질 때까지 남겨 둔다.
     fn name_sounds(&mut self) {
-        if !self.saved.names_told {
+        if !self.saved.names_told || rehearsing() {
             return;
         }
         let many = self.connected.len() > 1;
@@ -481,6 +501,7 @@ impl Battery {
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         match self.window.take() {
             Some(window) => {
+                self.record(None, cx);
                 let _ = window.update(cx, |_, window, _| window.remove_window());
                 self.saved.save();
             }
@@ -746,22 +767,207 @@ impl Battery {
             return;
         };
         let known = self.saved.dongles.entry(usb_id.to_owned()).or_default();
-        if id == WINDOWS_VOLUME {
+        if rehearsing() {
+            eprintln!("바꾸는 척: {id:#04x} {value:?}");
+            known.settings.insert(id, value);
+        } else if id == WINDOWS_VOLUME {
             if let Some(endpoint) = &one.dongle.endpoint
                 && audio::set_volume(endpoint, value[0]).is_ok()
             {
                 known.settings.insert(id, value);
             }
         } else {
-            known.pending.insert(id, value);
-            one.sent.remove(&id);
-            one.refused.remove(&id);
-            one.apply(known);
+            one.change(known, id, value);
         }
         self.unsaved = true;
         self.refresh(cx);
         // 줄 내용은 그대로여도 고치는 화면은 새 값을 보여야 한다
         cx.notify();
+    }
+
+    /// 새 키를 기다린다. 그동안은 정해 둔 단축키를 다시 누를 수 있게 모두 멈춘다.
+    pub fn record(&mut self, action: Option<Action>, cx: &mut Context<Self>) {
+        match action {
+            Some(_) => self.shortcuts.stop(),
+            None if self.recording.is_none() => return,
+            None => self.shortcuts.start(&self.saved.shortcuts),
+        }
+        self.recording = action.map(|action| (action, None));
+        cx.notify();
+    }
+
+    /// 기다리던 키가 눌렸다. 쓸 수 없는 키면 이유를 보이고 계속 기다린다.
+    pub fn recorded(&mut self, pressed: &Keystroke, cx: &mut Context<Self>) {
+        let Some((action, _)) = self.recording else {
+            return;
+        };
+        let key = shortcuts::from_keystroke(pressed).map_err(str::to_owned);
+        let checked = key.and_then(|key| {
+            let text = key.into_string();
+            let mut others = self.saved.shortcuts.iter();
+            if let Some((other, _)) = others.find(|o| *o.0 != action.key() && *o.1 == text) {
+                let other = Action::from_key(other).map_or("다른 단축키", Action::label);
+                return Err(format!("‘{other}’에 쓰고 있는 키입니다"));
+            }
+            if !self.shortcuts.can_use(key) {
+                return Err("Windows나 다른 프로그램이 쓰는 키입니다".into());
+            }
+            Ok(text)
+        });
+        match checked {
+            Ok(text) => {
+                self.saved.shortcuts.insert(action.key().into(), text);
+                self.saved.save();
+                self.record(None, cx);
+            }
+            Err(why) => {
+                self.recording = Some((action, Some(why)));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn forget_shortcut(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.saved.shortcuts.remove(action.key());
+        self.saved.save();
+        self.recording = None;
+        self.shortcuts.start(&self.saved.shortcuts);
+        cx.notify();
+    }
+
+    pub fn shortcut(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(action) = self.shortcuts.action(id) else {
+            return;
+        };
+        if let Err(why) = self.act(action, None, cx) {
+            let _ = self.messages.try_send(Message::Notify {
+                title: action.label().into(),
+                text: why.into(),
+            });
+        }
+    }
+
+    /// 단축키와 Stream Deck이 가리키는 버즈: 소리가 나가는 버즈, 아니면 연결된 첫 버즈
+    fn main_buds(&self) -> Option<&Connected> {
+        let output = audio::default_output();
+        let mut linked = self.connected.iter().filter(|c| c.linked());
+        let first = linked.clone().next();
+        linked
+            .find(|c| output.is_some() && c.dongle.endpoint == output)
+            .or(first)
+    }
+
+    /// 단축키나 Stream Deck 단추 하나. 꺼져 있는 버즈는 건드리지 않는다.
+    fn act(
+        &mut self,
+        action: Action,
+        usb_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        const OFF: &str = "연결된 버즈가 없습니다";
+        const UNREAD: &str = "버즈의 설정을 아직 읽지 못했습니다";
+        if action == Action::Window {
+            self.toggle(cx);
+            return Ok(());
+        }
+        let chosen = match usb_id {
+            Some(id) => {
+                let mut linked = self.connected.iter().filter(|c| c.linked());
+                linked.find(|c| c.dongle.usb_id == id)
+            }
+            None if action == Action::Output => self.next_output(),
+            None => self.main_buds(),
+        };
+        let one = chosen.ok_or(OFF)?;
+        let id = one.dongle.usb_id.clone();
+        let values = self.values(&id);
+        let (item, value) = match action {
+            Action::Window => return Ok(()),
+            Action::Output => {
+                let endpoint = one.dongle.endpoint.as_deref();
+                let endpoint = endpoint.ok_or("이 버즈의 소리 장치가 꺼져 있습니다")?;
+                if !rehearsing() {
+                    audio::switch_to(endpoint, &self.outputs())
+                        .map_err(|_| "소리 출력을 바꾸지 못했습니다")?;
+                }
+                self.refresh(cx);
+                return Ok(());
+            }
+            Action::Noise => (settings::NOISE, settings::next_noise(&values)),
+            Action::Mic => (settings::MIC, settings::flipped_mic(&values)),
+            Action::VolumeUp => (settings::VOLUME, settings::louder(&values, VOLUME_STEP)),
+            Action::VolumeDown => (settings::VOLUME, settings::louder(&values, -VOLUME_STEP)),
+        };
+        let value = value.ok_or(UNREAD)?;
+        if values.get(&item) != Some(&value) {
+            self.change(&id, item, value, cx);
+        }
+        Ok(())
+    }
+
+    /// 연결된 버즈 가운데 지금 소리가 나가는 버즈의 다음 것
+    fn next_output(&self) -> Option<&Connected> {
+        let output = audio::default_output();
+        let linked: Vec<&Connected> = self.connected.iter().filter(|c| c.linked()).collect();
+        let playing = |c: &&Connected| output.is_some() && c.dongle.endpoint == output;
+        let next = linked.iter().position(playing).map_or(0, |at| at + 1);
+        linked.get(next % linked.len().max(1)).copied()
+    }
+
+    pub fn deck(&mut self, request: &deck::Request, cx: &mut Context<Self>) -> deck::State {
+        let first = !self.deck_linked();
+        self.deck_seen = Some(Instant::now());
+        if first {
+            cx.notify();
+        }
+        let error = request.action.as_deref().and_then(|action| {
+            let Some(action) = Action::from_key(action) else {
+                return Some("이 버전에 없는 기능입니다");
+            };
+            self.act(action, request.buds.as_deref(), cx).err()
+        });
+        let output = audio::default_output();
+        let main = self.main_buds().map(|c| c.dongle.usb_id.clone());
+        let buds = self.connected.iter().zip(&self.rows).map(|(one, row)| {
+            let values = self.values(&row.usb_id);
+            let first = |id: u8, at: usize| values.get(&id).and_then(|v| v.get(at).copied());
+            let known = row.color.id != Color::UNKNOWN;
+            let colors = row.color.shades.iter().filter(|_| known);
+            deck::Buds {
+                id: row.usb_id.clone(),
+                name: row.name.clone(),
+                colors: colors.map(|c| format!("#{c:06X}")).collect(),
+                status: row.status.clone(),
+                linked: row.linked,
+                playing: output.is_some() && one.dongle.endpoint == output,
+                main: main.as_ref() == Some(&row.usb_id),
+                parts: row
+                    .buds
+                    .iter()
+                    .chain([&row.case])
+                    .map(|cell| deck::Part {
+                        percent: cell.percent,
+                        live: cell.live,
+                        estimated: cell.estimated,
+                        charging: cell.charging,
+                    })
+                    .collect(),
+                noise: first(settings::NOISE, 0),
+                muted: first(settings::MIC, 0).map(|v| v == 1),
+                volume: first(settings::VOLUME, 1),
+            }
+        });
+        deck::State {
+            version: update::VERSION,
+            error,
+            buds: buds.collect(),
+        }
+    }
+
+    /// 플러그인은 1초마다 물어본다
+    pub fn deck_linked(&self) -> bool {
+        self.deck_seen
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
     }
 
     /// `None`이면 이어폰이 알려 준 색으로 되돌린다.
@@ -802,7 +1008,35 @@ impl Battery {
     }
 }
 
+/// 단축키 한 번에 바뀌는 버즈 음량(30칸 중)
+const VOLUME_STEP: i8 = 2;
+
+/// 시험할 때 실제 버즈와 Windows 설정을 바꾸지 않는다. 배포 빌드에는 없다.
+fn rehearsing() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("INZONE_REHEARSE").is_some()
+}
+
 impl Connected {
+    fn linked(&self) -> bool {
+        self.link.is_some_and(Link::any)
+    }
+
+    /// 사용자가 고른 값. 앞서 보낸 값의 답이 오기 전에 되돌려도 빠지지 않게, 읽어 둔 값과 견주지 않고 보낸다.
+    fn change(&mut self, known: &mut Known, id: u8, value: Vec<u8>) {
+        if !settings::writable(id, &value) {
+            return;
+        }
+        known.pending.insert(id, value.clone());
+        self.refused.remove(&id);
+        // 아직 이 항목을 읽지 못했으면 읽은 뒤에 `apply`가 보낸다
+        if self.fresh.contains(&id) {
+            self.sent.insert(id);
+            let _ = self.changes.send(Values::from([(id, value)]));
+        } else {
+            self.sent.remove(&id);
+        }
+    }
+
     /// 기다리던 설정 가운데 이번 연결에서 지금 값을 읽은 것만 견주어, 다르면 바꾸고 같으면 지운다.
     fn apply(&mut self, known: &mut Known) {
         let left = settings::remaining(&known.pending, &known.settings);
@@ -1148,6 +1382,33 @@ mod tests {
             refused: BTreeSet::new(),
             full: None,
         }
+    }
+
+    #[test]
+    fn a_quick_second_press_is_sent_too() {
+        let (sender, sent) = mpsc::channel();
+        let mut one = one((true, true), None);
+        one.changes = sender;
+        let (off, on) = (vec![0, 255, 255], vec![1, 255, 255]);
+        let mut known = Known::default();
+        // 읽기 전에는 보내지 않고, 읽은 뒤 다르면 보낸다
+        one.change(&mut known, settings::MIC, off.clone());
+        assert!(sent.try_recv().is_err());
+        known.settings.insert(settings::MIC, on.clone());
+        one.fresh.insert(settings::MIC);
+        one.apply(&mut known);
+        // 버즈가 답하기 전에 되돌린다
+        one.change(&mut known, settings::MIC, on.clone());
+        let values: Vec<Values> = sent.try_iter().collect();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0][&settings::MIC], off);
+        assert_eq!(values[1][&settings::MIC], on);
+        // 마지막 답까지 오면 더 보낼 것이 없다
+        for reply in [off, on] {
+            known.settings.insert(settings::MIC, reply);
+            one.apply(&mut known);
+        }
+        assert!(known.pending.is_empty() && sent.try_recv().is_err());
     }
 
     #[test]

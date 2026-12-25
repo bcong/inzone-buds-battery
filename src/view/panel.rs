@@ -1,10 +1,11 @@
 //! 카드를 누르면 아래에 열리는 버즈 설정·정보와 프로그램 옵션
 
 use super::icons::{self, icon};
-use super::parts::{self, Look, Palette, button, icon_button, labeled, panel, switch, tile};
+use super::parts::{self, Click, Look, Palette, button, icon_button, labeled, panel, switch, tile};
 use super::{Page, Tab, View};
 use crate::app::{COLORS, MenuAction, Message, Row};
 use crate::settings::{self, Control, LINES, Line, MIC_LINE, Values};
+use crate::shortcuts::{self, Action};
 use crate::tray;
 use crate::update::{self, Update};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
@@ -554,6 +555,105 @@ impl View {
     }
 
     pub(super) fn draw_options(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let show = |keys: bool| -> Click {
+            Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.battery
+                    .update(cx, |battery, cx| battery.record(None, cx));
+                this.keys = keys;
+                // 새 키를 받을 수 있게
+                this.focus.focus(window, cx);
+                cx.notify();
+            }))
+        };
+        let choices = vec![
+            ("settings-2", "일반", show(false)),
+            ("keyboard", "단축키·Stream Deck", show(true)),
+        ];
+        let tabs = parts::tabs("options tabs", usize::from(self.keys), choices, colors);
+        let lines = if self.keys {
+            self.draw_shortcuts(colors, cx)
+        } else {
+            self.draw_general(colors, cx)
+        };
+        panel(colors)
+            .h(px(OPTIONS_HEIGHT))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(tabs)
+            .child(lines)
+    }
+
+    /// 하는 일마다 정해 둔 키, 그 아래에 Stream Deck 플러그인
+    fn draw_shortcuts(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let battery = self.battery.read(cx);
+        let mut lines: Vec<Div> = Vec::new();
+        for action in Action::ALL {
+            let recording = battery.recording.as_ref().filter(|r| r.0 == action);
+            let saved = battery.saved.shortcuts.get(action.key());
+            let keys = saved.map(|key| shortcuts::names(key)).unwrap_or_default();
+            let trouble = match recording {
+                Some((_, why)) => why.clone(),
+                None if battery.shortcuts.taken.contains(&action) => {
+                    Some("Windows나 다른 프로그램이 쓰고 있어 멈춤".into())
+                }
+                None => None,
+            };
+            let trouble = trouble.map(|why| {
+                labeled("triangle-alert", why, colors.low)
+                    .text_size(px(13.))
+                    .text_color(rgb(colors.low))
+                    .into_any_element()
+            });
+            let mark = tile(icon(picture_of(action), 18., colors.accent), colors);
+            let line = named(mark, action.label(), trouble);
+            let id = |what: &str| SharedString::from(format!("{what} {}", action.key()));
+            let start = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.focus.focus(window, cx);
+                this.battery
+                    .update(cx, |battery, cx| battery.record(Some(action), cx));
+            });
+            lines.push(if recording.is_some() {
+                let stop = cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.battery
+                        .update(cx, |battery, cx| battery.record(None, cx));
+                });
+                line.child(div().text_color(rgb(colors.accent)).child("키를 누르세요"))
+                    .child(button(id("stop"), "취소", Look::Outline, colors).on_click(stop))
+            } else if keys.is_empty() {
+                line.child(button(id("set"), "지정", Look::Outline, colors).on_click(start))
+            } else {
+                let clear = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.battery
+                        .update(cx, |battery, cx| battery.forget_shortcut(action, cx));
+                });
+                let keys = keys.join(" + ");
+                line.child(button(id("set"), keys, Look::Outline, colors).on_click(start))
+                    .child(
+                        icon_button(id("clear"), "x", "단축키 지우기", Look::Ghost, colors)
+                            .on_click(clear),
+                    )
+            });
+        }
+        let linked = battery.deck_linked();
+        let state = if linked {
+            labeled("check", "플러그인이 연결됨", colors.muted)
+        } else {
+            div().child("단추에 배터리를 보이고 소음 제어 등을 바꿉니다")
+        };
+        let state = state.text_size(px(13.)).text_color(rgb(colors.muted));
+        let mark = tile(icon("layout-grid", 18., colors.accent), colors);
+        let deck = named(mark, "Stream Deck 플러그인", Some(state.into_any_element()));
+        let get = (!linked).then(|| {
+            button("deck", "받기", Look::Outline, colors)
+                .on_click(|_, _, cx| cx.open_url(update::PLUGIN))
+        });
+        lines.push(deck.h(px(OPTION)).children(get));
+        boxed(lines, colors)
+    }
+
+    fn draw_general(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let saved = &self.battery.read(cx).saved;
         let options = [
             (
@@ -617,11 +717,7 @@ impl View {
                     let _ = messages.try_send(Message::Menu(action));
                 }))
         });
-        panel(colors).px(px(10.)).pb(px(10.)).child(section(
-            "프로그램 옵션",
-            lines.into_iter().chain([version]),
-            colors,
-        ))
+        boxed(lines.into_iter().chain([version]), colors)
     }
 
     /// 지금 버전과 업데이트 단추
@@ -680,7 +776,19 @@ impl View {
     }
 }
 
-pub(super) const OPTIONS_HEIGHT: f32 = SECTION_TITLE + OPTION * 6. + 5. + 2. + 10. + 2.;
+/// 어느 쪽을 봐도 같은 높이. 단축키 여섯 줄과 Stream Deck 한 줄이 더 길다.
+pub(super) const OPTIONS_HEIGHT: f32 = 42. + 8. + LINE * 6. + OPTION + 6. + 20. + 2.;
+
+fn picture_of(action: Action) -> &'static str {
+    match action {
+        Action::Window => "monitor",
+        Action::Output => "arrow-left-right",
+        Action::Noise => "audio-lines",
+        Action::Mic => "mic-off",
+        Action::VolumeUp => "volume-2",
+        Action::VolumeDown => "volume-1",
+    }
+}
 
 /// 여럿 가운데 고르는 단추. 그림이 있으면 그림으로, 이름은 마우스를 올리면 나온다.
 fn choice(id: ElementId, name: &'static str, on: bool, colors: &Palette) -> Stateful<Div> {
@@ -694,8 +802,6 @@ fn choice(id: ElementId, name: &'static str, on: bool, colors: &Palette) -> Stat
 fn chosen(on: bool) -> Look {
     if on { Look::Primary } else { Look::Ghost }
 }
-
-const SECTION_TITLE: f32 = 42.;
 
 /// 줄들을 담은 상자. 길면 이 상자 안에서만 스크롤된다.
 fn list(
@@ -726,20 +832,6 @@ fn bones(count: usize, colors: &Palette) -> Vec<Div> {
             .child(bone("value", 180., 14.))
     };
     (0..count).map(line).collect()
-}
-
-/// 제목 아래 상자 하나에 줄들을 담는다.
-fn section(title: &'static str, lines: impl IntoIterator<Item = Div>, colors: &Palette) -> Div {
-    let title = div()
-        .h(px(SECTION_TITLE))
-        .flex()
-        .items_center()
-        .px(px(4.))
-        .pt(px(4.))
-        .text_color(rgb(colors.accent))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(title);
-    div().child(title).child(boxed(lines, colors))
 }
 
 /// 줄 사이마다 선을 긋는다.

@@ -49,6 +49,8 @@ pub struct View {
     tab: Tab,
     /// 터치 탭에서 보고 있는 쪽
     side: u8,
+    /// 옵션에서 단축키 쪽을 보고 있는지
+    keys: bool,
     /// 동기화에서 뺀 버즈. 화면을 새로 열면 비워 모두 고른 상태로 시작한다.
     skipped: BTreeSet<String>,
     /// 마우스를 올린 카드
@@ -324,7 +326,13 @@ impl View {
                 cx.notify();
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() && this.menu.take().is_some() {
+                if window.is_window_active() {
+                    return;
+                }
+                // 다른 프로그램을 쓰는 동안 단축키가 멈춰 있지 않게 한다
+                this.battery
+                    .update(cx, |battery, cx| battery.record(None, cx));
+                if this.menu.take().is_some() {
                     cx.notify();
                 }
             }),
@@ -352,6 +360,7 @@ impl View {
             page: Page::Home,
             tab: Tab::Sound,
             side: 0,
+            keys: false,
             skipped: BTreeSet::new(),
             hovered: None,
             opening: None,
@@ -370,6 +379,8 @@ impl View {
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_renaming(cx);
+        self.battery
+            .update(cx, |battery, cx| battery.record(None, cx));
         self.choosing = None;
         self.menu = None;
         let known = match (&self.page, &page) {
@@ -671,6 +682,15 @@ impl Render for View {
                             .update(cx, |battery, cx| battery.sync_names(cx));
                     }
                     return;
+                }
+                if this.battery.read(cx).recording.is_some() {
+                    cx.stop_propagation();
+                    return this.battery.update(cx, |battery, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" => battery.record(None, cx),
+                            _ => battery.recorded(&event.keystroke, cx),
+                        }
+                    });
                 }
                 if event.keystroke.key != "escape" {
                     return;

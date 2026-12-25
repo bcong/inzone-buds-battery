@@ -217,6 +217,27 @@ pub fn edited_touch(values: &Values, side: u8, tap: u8, function: u8) -> Option<
     known(TOUCH, &param).then_some(param)
 }
 
+/// 버즈를 눌러 바꿀 때와 같은 차례로 다음 소음 제어. 아직 읽지 못했으면 `None`.
+pub fn next_noise(values: &Values) -> Option<Vec<u8>> {
+    let mut value = values.get(&NOISE).filter(|v| known(NOISE, v))?.clone();
+    let cycle = values.get(&NOISE_CYCLE).filter(|v| known(NOISE_CYCLE, v));
+    let used = |mode: &u8| cycle.is_none_or(|c| c[usize::from(*mode)] == 1);
+    value[0] = (1..=3).map(|step| (value[0] + step) % 3).find(used)?;
+    Some(value)
+}
+
+pub fn flipped_mic(values: &Values) -> Option<Vec<u8>> {
+    let now = MIC_LINE.part(values, 0)?;
+    MIC_LINE.edited(values, 0, 1 - now)
+}
+
+/// 버즈 음량을 올리거나 내린다. 끝에 닿으면 거기서 멈춘다.
+pub fn louder(values: &Values, by: i8) -> Option<Vec<u8>> {
+    let mut value = values.get(&VOLUME).filter(|v| known(VOLUME, v))?.clone();
+    value[1] = value[1].saturating_add_signed(by).min(30);
+    Some(value)
+}
+
 pub fn volume_muted(values: &Values) -> bool {
     values.get(&VOLUME).is_some_and(|v| v.first() == Some(&1))
 }
@@ -576,5 +597,27 @@ mod tests {
             remaining(&pending, &current),
             Values::from([(MIC, vec![1, 0xFF, 0xFF])])
         );
+    }
+
+    #[test]
+    fn one_press_moves_one_step() {
+        let mut values = Values::from([
+            (NOISE, vec![0, 20, 255, 0]),
+            (NOISE_CYCLE, vec![0, 1, 1]),
+            (MIC, vec![0, 255, 255]),
+            (VOLUME, vec![0, 29, 255]),
+        ]);
+        // 돌아가며 쓰지 않는 "끔"은 건너뛴다
+        for mode in [1, 2, 1] {
+            values.insert(NOISE, next_noise(&values).unwrap());
+            assert_eq!(values[&NOISE], [mode, 20, 255, 0]);
+        }
+        assert_eq!(flipped_mic(&values).unwrap(), [1, 255, 255]);
+        assert_eq!(louder(&values, 2).unwrap(), [0, 30, 255]);
+        values.insert(VOLUME, vec![0, 1, 255]);
+        assert_eq!(louder(&values, -2).unwrap(), [0, 0, 255]);
+        let nothing = Values::new();
+        assert!(next_noise(&nothing).is_none() && flipped_mic(&nothing).is_none());
+        assert!(louder(&nothing, 2).is_none());
     }
 }

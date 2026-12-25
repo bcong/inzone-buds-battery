@@ -1,0 +1,125 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.bcong.inzone-desk",
+  "Name": "INZONE Desk",
+  "Version": "1.5.0.0",
+  "Author": "bcong",
+  "Description": "소니 INZONE Buds 여러 대의 배터리를 보고 소음 제어, 마이크, 음량을 바꿉니다. INZONE Desk 프로그램이 켜져 있어야 합니다.",
+  "URL": "https://github.com/bcong/inzone-desk",
+  "Category": "INZONE Desk",
+  "CategoryIcon": "imgs/category",
+  "Icon": "imgs/plugin",
+  "CodePath": "plugin.js",
+  "PropertyInspectorPath": "settings.html",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "7.1"
+  },
+  "Nodejs": {
+    "Version": "24"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "com.bcong.inzone-desk.battery",
+      "Name": "배터리",
+      "Tooltip": "왼쪽, 오른쪽, 케이스 배터리를 보여 줍니다. 누르면 INZONE Desk 창을 열거나 숨깁니다.",
+      "Icon": "imgs/battery",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/battery-key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.bcong.inzone-desk.output",
+      "Name": "소리 낼 버즈 바꾸기",
+      "Tooltip": "누르면 연결된 다음 버즈로 Windows 소리를 돌립니다.",
+      "Icon": "imgs/output",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/output-key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.bcong.inzone-desk.noise",
+      "Name": "소음 제어 전환",
+      "Tooltip": "지금 소음 제어를 보여 주고, 누르면 다음으로 바꿉니다.",
+      "Icon": "imgs/noise",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/noise-key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.bcong.inzone-desk.mic",
+      "Name": "마이크 음소거",
+      "Tooltip": "음소거인지 보여 주고, 누르면 켜고 끕니다.",
+      "Icon": "imgs/mic",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/mic-key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.bcong.inzone-desk.volume-up",
+      "Name": "버즈 음량 올리기",
+      "Tooltip": "버즈 음량을 보여 주고, 누르면 두 칸 올립니다.",
+      "Icon": "imgs/volume-up",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/volume-up-key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.bcong.inzone-desk.volume-down",
+      "Name": "버즈 음량 내리기",
+      "Tooltip": "버즈 음량을 보여 주고, 누르면 두 칸 내립니다.",
+      "Icon": "imgs/volume-down",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/volume-down-key",
+          "ShowTitle": false
+        }
+      ]
+    }
+  ]
+}

@@ -22,6 +22,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/bcong/inzone-desk/releases/latest";
 /// 받을 파일은 이 계정의 릴리스에 있는 것만 믿는다.
 const TRUSTED: &str = "https://github.com/bcong/";
+/// 가장 새 릴리스의 Stream Deck 플러그인
+pub const PLUGIN: &str = "https://github.com/bcong/inzone-desk/releases/latest/download/com.bcong.inzone-desk.streamDeckPlugin";
 const FILE: &str = "inzone-desk.exe";
 const LARGEST: usize = 64 << 20;
 

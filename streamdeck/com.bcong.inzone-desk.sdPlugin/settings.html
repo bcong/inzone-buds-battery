@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<style>
+  body { margin: 12px; background: #2d2d2d; color: #d8d8d8; font: 12px "Malgun Gothic", "Segoe UI", sans-serif; }
+  label { display: flex; align-items: center; gap: 12px; }
+  span { width: 80px; text-align: right; color: #a8a8a8; }
+  select { flex: 1; height: 28px; padding: 0 6px; border: 0; border-radius: 3px; background: #3d3d3d; color: inherit; font: inherit; }
+  p { margin: 10px 0 0 92px; line-height: 1.5; color: #a8a8a8; }
+</style>
+<label><span>버즈</span><select id="buds"><option value="">지금 쓰는 버즈</option></select></label>
+<p id="note"></p>
+<script>
+  const select = document.getElementById("buds");
+  const note = document.getElementById("note");
+  window.connectElgatoStreamDeckSocket = (port, uuid, event, info, actionInfo) => {
+    const { action, payload } = JSON.parse(actionInfo);
+    let settings = payload.settings || {};
+    const deck = new WebSocket(`ws://127.0.0.1:${port}`);
+    const send = (message) => deck.send(JSON.stringify({ context: uuid, ...message }));
+    const show = (list) => {
+      const all = list || [];
+      // 동글을 빼 두었어도 고른 것은 남겨 둔다
+      if (settings.buds && !all.some((b) => b.id === settings.buds)) all.push({ id: settings.buds, name: "지금 없는 버즈" });
+      select.length = 1;
+      for (const { id, name } of all) select.add(new Option(name, id));
+      select.value = settings.buds || "";
+      note.textContent = list ? "" : "INZONE Desk를 켜면 버즈를 고를 수 있습니다.";
+    };
+    deck.onopen = () => {
+      deck.send(JSON.stringify({ event, uuid }));
+      send({ event: "sendToPlugin", action, payload: { want: "buds" } });
+    };
+    deck.onmessage = ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.event === "sendToPropertyInspector") show(message.payload.list);
+      if (message.event === "didReceiveSettings") settings = message.payload.settings;
+    };
+    select.onchange = () => {
+      settings = { ...settings, buds: select.value };
+      send({ event: "setSettings", payload: settings });
+    };
+  };
+</script>
+</html>

@@ -24,4 +24,9 @@ jobs:
           $exe = "target/release/inzone-desk.exe"
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  inzone-desk.exe" | Set-Content inzone-desk.exe.sha256
-          gh release create $env:GITHUB_REF_NAME $exe inzone-desk.exe.sha256 --title $env:GITHUB_REF_NAME --generate-notes
+          # .streamDeckPlugin은 플러그인 폴더를 그대로 묶은 zip이다
+          $manifest = "streamdeck/com.bcong.inzone-desk.sdPlugin/manifest.json"
+          if ("v" + (Get-Content $manifest -Raw | ConvertFrom-Json).Version -ne "$env:GITHUB_REF_NAME.0") { exit 1 }
+          Compress-Archive (Split-Path $manifest) plugin.zip
+          Move-Item plugin.zip com.bcong.inzone-desk.streamDeckPlugin
+          gh release create $env:GITHUB_REF_NAME $exe inzone-desk.exe.sha256 com.bcong.inzone-desk.streamDeckPlugin --title $env:GITHUB_REF_NAME --generate-notes

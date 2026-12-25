@@ -39,6 +39,8 @@ pub struct Saved {
     pub auto_update: bool,
     /// 마지막으로 바꿔 넣은 버전. 바꿨는데도 옛 버전이면 스스로 되풀이하지 않는다.
     pub installed: Option<String>,
+    /// 하는 일과 키. 처음에는 비어 있다. 모르는 이름이 있어도 나머지는 읽히게 글자로 둔다.
+    pub shortcuts: BTreeMap<String, String>,
     pub dongles: BTreeMap<String, Known>,
 }
 
@@ -52,6 +54,7 @@ impl Default for Saved {
             names_told: false,
             auto_update: true,
             installed: None,
+            shortcuts: BTreeMap::new(),
             dongles: BTreeMap::new(),
         }
     }
