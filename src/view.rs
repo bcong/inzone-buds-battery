@@ -7,6 +7,7 @@ mod parts;
 mod sync;
 
 use crate::app::{Battery, Cell, Color, Message, Row};
+use crate::update::Update;
 use gpui_kit::*;
 pub use icons::Icons;
 use panel::{Level, Renaming};
@@ -54,8 +55,8 @@ pub struct View {
     hovered: Option<String>,
     /// 있는 동안 새로 연 화면에 자리만 보여 준다
     opening: Option<Task<()>>,
-    /// 넓게 펼치기 전 창 자리. 접으면 돌아간다.
-    home: Option<Point<Pixels>>,
+    /// 사람이 놓은 창 자리. 펼치느라 밀려났거나 화면이 좁아졌어도 접거나 다시 켜면 여기로 돌아간다.
+    home: Point<Pixels>,
     /// 마지막으로 프로그램이 옮겨 놓은 자리. 다르면 사람이 끌어 옮긴 것이다.
     placed: Point<Pixels>,
     levels: Vec<Level>,
@@ -99,8 +100,10 @@ pub fn open(
     cx.set_reduce_motion(!animates());
     let on_top = state.saved.on_top;
     let size = page_size(&Page::Home, state, max_size(cx));
-    let bounds = place(state.saved.position, size, cx);
+    let (display, bounds) = place(state.saved.position, size, cx);
     let options = WindowOptions {
+        // 정해 주지 않으면 주 모니터로 보고, 다른 모니터의 자리는 무시된다
+        display_id: display,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         kind: WindowKind::PopUp,
@@ -113,8 +116,8 @@ pub fn open(
         frame(window);
         set_on_top(window, on_top);
         // 창을 만들 때 테두리만큼 어긋난 자리를 저장한 자리로 맞춘다
-        fit(window, size, bounds.origin, cx);
-        cx.new(|cx| View::new(battery, size, window, cx))
+        let placed = fit(window, bounds, true, cx);
+        cx.new(|cx| View::new(battery, bounds, placed, window, cx))
     })
 }
 
@@ -133,28 +136,48 @@ fn animates() -> bool {
     read.is_err() || on.as_bool()
 }
 
-/// 저장한 자리가 지금 있는 모니터 안이면 그 자리, 아니면 주 모니터 오른쪽 아래
-fn place(saved: Option<(f32, f32)>, size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
+/// 저장한 자리와 그 자리의 모니터. 저장한 적이 없으면 주 모니터 오른쪽 아래
+fn place(
+    saved: Option<(f32, f32)>,
+    size: Size<Pixels>,
+    cx: &App,
+) -> (Option<DisplayId>, Bounds<Pixels>) {
     if let Some((x, y)) = saved {
         let bounds = Bounds::new(point(px(x), px(y)), size);
-        if cx
-            .displays()
-            .iter()
-            .any(|d| d.bounds().contains(&bounds.center()))
-        {
-            return bounds;
-        }
+        return (nearest(bounds, cx).map(|d| d.id()), bounds);
     }
-    let area = cx
-        .primary_display()
+    let display = cx.primary_display();
+    let area = display
+        .as_ref()
         .map_or(Bounds::default(), |d| d.visible_bounds());
-    let corner = area.bottom_right();
-    Bounds::new(
-        point(
-            corner.x - size.width - px(16.),
-            corner.y - size.height - px(16.),
-        ),
-        size,
+    let corner = area.bottom_right() - point(size.width + px(16.), size.height + px(16.));
+    (display.map(|d| d.id()), Bounds::new(corner, size))
+}
+
+/// 창 가운데가 있는 모니터. 모든 모니터를 벗어났으면 가장 가까운 것
+fn nearest(window: Bounds<Pixels>, cx: &App) -> Option<std::rc::Rc<dyn PlatformDisplay>> {
+    let center = window.center();
+    let away = |display: &std::rc::Rc<dyn PlatformDisplay>| {
+        let inside = hold(Bounds::new(center, Size::default()), display.bounds());
+        let off = center - inside;
+        f32::from(off.x).hypot(f32::from(off.y))
+    };
+    let displays = cx.displays().into_iter();
+    displays.min_by(|a, b| away(a).total_cmp(&away(b)))
+}
+
+/// 화면 밖으로 나간 만큼만 안으로 당겨 화면 끝에 맞춘 자리
+fn hold(window: Bounds<Pixels>, screen: Bounds<Pixels>) -> Point<Pixels> {
+    let low = screen.bottom_right();
+    point(
+        window
+            .left()
+            .min(low.x - window.size.width)
+            .max(screen.left()),
+        window
+            .top()
+            .min(low.y - window.size.height)
+            .max(screen.top()),
     )
 }
 
@@ -187,18 +210,20 @@ fn page_size(page: &Page, battery: &Battery, most: Size<Pixels>) -> Size<Pixels>
     size(px(width + 2.), px(TITLE + PAD + cards + below + PAD + 2.)).min(&most)
 }
 
-/// 크기를 바꾸고, 화면 밖으로 넘치면 안쪽으로 옮긴다. 놓은 자리를 돌려준다.
-fn fit(window: &mut Window, to: Size<Pixels>, wish: Point<Pixels>, cx: &App) -> Point<Pixels> {
-    window.resize(to);
-    let area = window
-        .display(cx)
-        .or_else(|| cx.primary_display())
-        .map_or(Bounds::default(), |d| d.visible_bounds());
-    let low = area.bottom_right();
-    let x = wish.x.min(low.x - to.width).max(area.left());
-    let y = wish.y.min(low.y - to.height).max(area.top());
+/// 크기를 바꾸고, 화면 밖으로 넘치면 화면 끝에 맞춘다. 놓은 자리를 돌려준다.
+/// 사람이 놓은 자리(`home`)는 작업 표시줄과 겹쳐도 그대로 둔다.
+fn fit(window: &mut Window, wish: Bounds<Pixels>, home: bool, cx: &App) -> Point<Pixels> {
+    window.resize(wish.size);
+    let to = nearest(wish, cx).map_or(wish.origin, |display| {
+        let screen = if home {
+            display.bounds()
+        } else {
+            display.visible_bounds()
+        };
+        hold(wish, screen)
+    });
     let Some(hwnd) = hwnd(window) else {
-        return wish;
+        return to;
     };
     // 보이지 않는 테두리만큼 어긋나지 않게, 지금 자리에서 얼마나 옮길지로 셈한다
     let now = window.bounds().origin;
@@ -211,15 +236,15 @@ fn fit(window: &mut Window, to: Size<Pixels>, wish: Point<Pixels>, cx: &App) -> 
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                frame.left + real(x - now.x),
-                frame.top + real(y - now.y),
+                frame.left + real(to.x - now.x),
+                frame.top + real(to.y - now.y),
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }
-    point(x, y)
+    to
 }
 
 fn hwnd(window: &Window) -> Option<HWND> {
@@ -279,7 +304,8 @@ pub fn set_on_top(window: &Window, on: bool) {
 impl View {
     fn new(
         battery: Entity<Battery>,
-        size: Size<Pixels>,
+        home: Bounds<Pixels>,
+        placed: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -308,15 +334,13 @@ impl View {
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let origin = window.bounds().origin;
-                if this.home.is_some() {
-                    // 펼치느라 밀려난 자리는 기억하지 않는다
-                    let off = origin - this.placed;
-                    if off.x.abs() <= px(1.) && off.y.abs() <= px(1.) {
-                        return;
-                    }
-                    this.home = Some(origin);
-                    this.placed = origin;
+                // 프로그램이 옮긴 자리는 기억하지 않는다
+                let off = origin - this.placed;
+                if off.x.abs() <= px(1.) && off.y.abs() <= px(1.) {
+                    return;
                 }
+                this.home = origin;
+                this.placed = origin;
                 this.battery.update(cx, |battery, _| battery.moved(origin));
             }),
         ];
@@ -324,15 +348,15 @@ impl View {
         let nice = fonts.iter().any(|name| name == "Pretendard");
         Self {
             battery,
-            size,
+            size: home.size,
             page: Page::Home,
             tab: Tab::Sound,
             side: 0,
             skipped: BTreeSet::new(),
             hovered: None,
             opening: None,
-            home: None,
-            placed: Point::default(),
+            home: home.origin,
+            placed,
             levels: Vec::new(),
             choosing: None,
             renaming: None,
@@ -388,15 +412,10 @@ impl View {
     /// 내용에 맞는 크기가 달라졌으면 창을 맞춘다.
     fn fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wanted = page_size(&self.page, self.battery.read(cx), max_size(cx));
-        let origin = window.bounds().origin;
-        let wish = if self.page == Page::Home {
-            self.home.take().unwrap_or(origin)
-        } else {
-            *self.home.get_or_insert(origin)
-        };
         if wanted != self.size {
             self.size = wanted;
-            self.placed = fit(window, wanted, wish, cx);
+            let wish = Bounds::new(self.home, wanted);
+            self.placed = fit(window, wish, self.page == Page::Home, cx);
         }
     }
 
@@ -440,10 +459,23 @@ impl View {
             );
         if let Some(source) = source.filter(|_| !syncing) {
             title = title.child(
-                icon_button("sync", "refresh-cw", "설정 동기화", Look::Ghost, colors).on_click(
+                icon_button("sync", "copy", "설정 동기화", Look::Ghost, colors).on_click(
                     cx.listener(move |this, _, window, cx| {
                         this.go(Page::Sync(source.clone()), window, cx);
                     }),
+                ),
+            );
+        }
+        let fresh = match &self.battery.read(cx).update {
+            Update::Available(release) => Some(&release.version),
+            Update::Ready(version) => Some(version),
+            _ => None,
+        };
+        if let Some(version) = fresh.filter(|_| !syncing) {
+            let name = format!("새 버전 {version}");
+            title = title.child(
+                icon_button("fresh", "download", name, Look::Primary, colors).on_click(
+                    cx.listener(|this, _, window, cx| this.go(Page::Options, window, cx)),
                 ),
             );
         }
@@ -957,4 +989,24 @@ fn draw_bud(cell: &Cell, waiting: bool, colors: &Palette, cx: &App) -> Div {
         )
         .child(bar)
         .children(note)
+}
+
+#[cfg(test)]
+mod tests {
+    // 전부 가져오면 GPUI의 #[test]가 표준 것을 가린다
+    use super::hold;
+    use gpui_kit::{Bounds, Point, point, px, size};
+
+    #[test]
+    fn pulls_the_window_back_only_as_far_as_the_edge() {
+        let area =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let held = |x, y| hold(area(x, y, 630., 370.), area(-1080., 0., 1080., 1920.));
+        assert_eq!(held(-900., 100.), point(px(-900.), px(100.)));
+        assert_eq!(held(-1300., 100.), point(px(-1080.), px(100.)));
+        assert_eq!(held(-200., 1900.), point(px(-630.), px(1550.)));
+        // 화면보다 크면 왼쪽 위를 보여 준다
+        let big = hold(area(5., 5., 200., 200.), area(0., 0., 100., 100.));
+        assert_eq!(big, Point::default());
+    }
 }

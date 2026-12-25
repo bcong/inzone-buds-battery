@@ -27,6 +27,7 @@ pub struct Tray {
     on_top: CheckMenuItem,
     auto_switch: CheckMenuItem,
     full_alert: CheckMenuItem,
+    auto_update: CheckMenuItem,
     autostart: CheckMenuItem,
     quit: MenuItem,
     /// 지금 아이콘의 색 번호
@@ -51,6 +52,7 @@ impl Tray {
             None,
         );
         let full_alert = CheckMenuItem::new("충전 완료 알림", true, saved.full_alert, None);
+        let auto_update = CheckMenuItem::new("자동 업데이트", true, saved.auto_update, None);
         let autostart = CheckMenuItem::new("Windows 시작 시 실행", true, autostarts(), None);
         let quit = MenuItem::new("종료", true, None);
         let menu = Menu::new();
@@ -59,6 +61,7 @@ impl Tray {
             &on_top,
             &auto_switch,
             &full_alert,
+            &auto_update,
             &autostart,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -88,6 +91,7 @@ impl Tray {
             on_top,
             auto_switch,
             full_alert,
+            auto_update,
             autostart,
             quit,
             color: Cell::new(color.id),
@@ -100,6 +104,8 @@ impl Tray {
             Some(MenuAction::Toggle)
         } else if id == self.full_alert.id() {
             Some(MenuAction::FullAlert(self.full_alert.is_checked()))
+        } else if id == self.auto_update.id() {
+            Some(MenuAction::AutoUpdate(self.auto_update.is_checked()))
         } else if id == self.on_top.id() {
             Some(MenuAction::OnTop(self.on_top.is_checked()))
         } else if id == self.auto_switch.id() {
@@ -130,6 +136,7 @@ impl Tray {
         self.on_top.set_checked(saved.on_top);
         self.auto_switch.set_checked(saved.auto_switch);
         self.full_alert.set_checked(saved.full_alert);
+        self.auto_update.set_checked(saved.auto_update);
         self.autostart.set_checked(autostarts());
     }
 

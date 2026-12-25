@@ -6,6 +6,7 @@ use super::{Page, Tab, View};
 use crate::app::{COLORS, MenuAction, Message, Row};
 use crate::settings::{self, Control, LINES, Line, MIC_LINE, Values};
 use crate::tray;
+use crate::update::{self, Update};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::base::slider::{
     Slider, SliderEvent, SliderIndicator, SliderState, SliderThumb, SliderTrack,
@@ -570,6 +571,13 @@ impl View {
                 MenuAction::FullAlert(!saved.full_alert),
             ),
             (
+                "download",
+                "자동 업데이트",
+                "새 버전을 받아 두고 다시 켤 때 바꿉니다",
+                saved.auto_update,
+                MenuAction::AutoUpdate(!saved.auto_update),
+            ),
+            (
                 "pin",
                 "항상 위에 표시",
                 "다른 창에 가려지지 않습니다",
@@ -585,6 +593,7 @@ impl View {
             ),
         ];
         let messages = self.battery.read(cx).messages().clone();
+        let version = self.draw_update(colors, cx);
         let lines = options.map(|(picture, label, about, on, action)| {
             let messages = messages.clone();
             let text = div()
@@ -608,14 +617,70 @@ impl View {
                     let _ = messages.try_send(Message::Menu(action));
                 }))
         });
-        panel(colors)
-            .px(px(10.))
-            .pb(px(10.))
-            .child(section("프로그램 옵션", lines, colors))
+        panel(colors).px(px(10.)).pb(px(10.)).child(section(
+            "프로그램 옵션",
+            lines.into_iter().chain([version]),
+            colors,
+        ))
+    }
+
+    /// 지금 버전과 업데이트 단추
+    fn draw_update(&self, colors: &Palette, cx: &App) -> Div {
+        let battery = self.battery.read(cx);
+        let color = colors.muted;
+        let (state, action) = match &battery.update {
+            Update::Idle => (div().child("업데이트를 아직 확인하지 않음"), Some("확인")),
+            Update::Checking => (parts::busy("업데이트 확인 중", 13., color, cx), None),
+            Update::Latest => (labeled("check", "최신 버전입니다", color), Some("확인")),
+            Update::Available(release) => {
+                let text = format!("새 버전 {}이 있습니다", release.version);
+                (labeled("download", text, colors.accent), Some("업데이트"))
+            }
+            Update::Installing(version) => {
+                let text = format!("{version} 받는 중");
+                (parts::busy(text, 13., color, cx), None)
+            }
+            Update::Ready(version) => {
+                let text = format!("다시 켜면 {version}으로 바뀝니다");
+                (labeled("check", text, colors.accent), Some("다시 켜기"))
+            }
+            Update::Failed(why) => {
+                let why = labeled("triangle-alert", why.clone(), colors.low);
+                (why, Some("다시 시도"))
+            }
+        };
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .line_height(px(21.))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("버전 {}", update::VERSION)),
+            )
+            .child(state.text_size(px(13.)).text_color(rgb(color)));
+        let messages = battery.messages().clone();
+        let next = action.map(|label| {
+            let look = match battery.update {
+                Update::Available(_) | Update::Ready(_) => Look::Primary,
+                _ => Look::Outline,
+            };
+            button("update", label, look, colors).on_click(move |_, _, _| {
+                let _ = messages.try_send(Message::UpdateNow);
+            })
+        });
+        div()
+            .h(px(OPTION))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(tile(icon("info", 18., colors.accent), colors))
+            .child(text)
+            .children(next)
     }
 }
 
-pub(super) const OPTIONS_HEIGHT: f32 = SECTION_TITLE + OPTION * 4. + 3. + 2. + 10. + 2.;
+pub(super) const OPTIONS_HEIGHT: f32 = SECTION_TITLE + OPTION * 6. + 5. + 2. + 10. + 2.;
 
 /// 여럿 가운데 고르는 단추. 그림이 있으면 그림으로, 이름은 마우스를 올리면 나온다.
 fn choice(id: ElementId, name: &'static str, on: bool, colors: &Palette) -> Stateful<Div> {

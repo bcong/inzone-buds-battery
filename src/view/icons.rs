@@ -89,7 +89,7 @@ pub fn of_choice(name: &str) -> Option<&'static str> {
     })
 }
 
-const ICONS: [(&str, &[u8]); 50] = [
+const ICONS: [(&str, &[u8]); 51] = [
     (
         "arrow-left-right",
         include_bytes!("../../assets/icons/arrow-left-right.svg"),
@@ -113,6 +113,10 @@ const ICONS: [(&str, &[u8]); 50] = [
     ("check", include_bytes!("../../assets/icons/check.svg")),
     ("clock", include_bytes!("../../assets/icons/clock.svg")),
     ("cpu", include_bytes!("../../assets/icons/cpu.svg")),
+    (
+        "download",
+        include_bytes!("../../assets/icons/download.svg"),
+    ),
     ("ear", include_bytes!("../../assets/icons/ear.svg")),
     ("eye-off", include_bytes!("../../assets/icons/eye-off.svg")),
     (
@@ -158,10 +162,7 @@ const ICONS: [(&str, &[u8]); 50] = [
         include_bytes!("../../assets/icons/power-off.svg"),
     ),
     ("power", include_bytes!("../../assets/icons/power.svg")),
-    (
-        "refresh-cw",
-        include_bytes!("../../assets/icons/refresh-cw.svg"),
-    ),
+    ("copy", include_bytes!("../../assets/icons/copy.svg")),
     ("repeat", include_bytes!("../../assets/icons/repeat.svg")),
     ("rocket", include_bytes!("../../assets/icons/rocket.svg")),
     (

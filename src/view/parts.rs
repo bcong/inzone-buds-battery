@@ -379,7 +379,7 @@ pub fn tile(content: impl IntoElement, colors: &Palette) -> Div {
 pub fn icon_button(
     id: impl Into<ElementId>,
     picture: &'static str,
-    name: &'static str,
+    name: impl Into<SharedString>,
     look: Look,
     colors: &Palette,
 ) -> Stateful<Div> {

@@ -113,7 +113,7 @@ impl View {
             }
             if many {
                 let sync = go(Page::Sync(id.clone()));
-                entries.extend([Rule, Item("refresh-cw", "다른 버즈도 이 설정으로", sync)]);
+                entries.extend([Rule, Item("copy", "다른 버즈도 이 설정으로", sync)]);
             }
             return entries;
         }

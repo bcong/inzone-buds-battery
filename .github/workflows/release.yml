@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
+      # 버전이 태그와 다르면 받은 프로그램이 업데이트를 되풀이한다
+      - run: if ("v" + (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version -ne $env:GITHUB_REF_NAME) { exit 1 }
+        shell: pwsh
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: 올리기

@@ -7,6 +7,7 @@ use crate::monitor::{self, Event};
 use crate::protocol::{Levels, Link, Reply};
 use crate::settings::{self, Values, WINDOWS_VOLUME};
 use crate::store::{Known, Saved};
+use crate::update::{self, Release, Update};
 use crate::view::{self, View};
 use async_channel::Sender;
 use gpui_kit::*;
@@ -25,6 +26,11 @@ pub enum Message {
     /// 창에서 오른쪽 클릭
     WindowMenu,
     Menu(MenuAction),
+    Update(Update),
+    /// 업데이트 단추를 눌렀다
+    UpdateNow,
+    /// 스스로 업데이트를 볼 때가 됐다
+    UpdateDue,
     Notify {
         title: String,
         text: String,
@@ -35,6 +41,7 @@ pub enum Message {
 pub enum MenuAction {
     Toggle,
     FullAlert(bool),
+    AutoUpdate(bool),
     OnTop(bool),
     AutoSwitch(bool),
     Autostart(bool),
@@ -119,6 +126,9 @@ pub struct Battery {
     pub rows: Vec<Row>,
     /// 동글을 한 번이라도 찾아 보았는지
     pub scanned: bool,
+    pub update: Update,
+    /// 받고 나면 바로 다시 켤지. 단추로 시작한 업데이트만 그렇다.
+    restart: bool,
     connected: Vec<Connected>,
     sessions: u64,
     unsaved: bool,
@@ -138,10 +148,22 @@ impl Battery {
                 std::thread::sleep(Duration::from_secs(5));
             }
         });
+        if update::enabled() {
+            let due = messages.clone();
+            std::thread::spawn(move || {
+                // 켜자마자는 버즈를 찾느라 바쁘다
+                std::thread::sleep(Duration::from_secs(5));
+                while due.send_blocking(Message::UpdateDue).is_ok() {
+                    std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+                }
+            });
+        }
         Self {
             saved: Saved::load(),
             rows: Vec::new(),
             scanned: false,
+            update: Update::Idle,
+            restart: false,
             connected: Vec::new(),
             sessions: 0,
             unsaved: false,
@@ -471,6 +493,116 @@ impl Battery {
         self.saved.save();
         if let Some(window) = self.window {
             let _ = window.update(cx, |_, window, _| view::set_on_top(window, on));
+        }
+    }
+
+    pub fn set_auto_update(&mut self, on: bool) {
+        self.saved.auto_update = on;
+        self.saved.save();
+        if on {
+            let _ = self.messages.try_send(Message::UpdateDue);
+        }
+    }
+
+    /// 자동 업데이트를 켜 두었으면 새 버전을 찾아 받아 둔다.
+    pub fn update_due(&mut self, cx: &mut Context<Self>) {
+        if !self.saved.auto_update {
+            return;
+        }
+        match self.update {
+            Update::Ready(_) => self.restart_unseen(cx),
+            Update::Checking | Update::Installing(_) => {}
+            Update::Idle | Update::Latest | Update::Available(_) | Update::Failed(_) => {
+                self.look_for_update(cx);
+            }
+        }
+    }
+
+    /// 단추 하나로 지금 할 수 있는 다음 일을 한다: 찾기, 받아서 다시 켜기, 다시 켜기
+    pub fn update_now(&mut self, cx: &mut Context<Self>) {
+        match self.update.clone() {
+            Update::Checking | Update::Installing(_) => {}
+            Update::Idle | Update::Latest | Update::Failed(_) => self.look_for_update(cx),
+            Update::Available(release) => {
+                self.restart = true;
+                self.install(release, cx);
+            }
+            Update::Ready(_) => self.restart_into_new(false, cx),
+        }
+    }
+
+    pub fn updated(&mut self, update: Update, cx: &mut Context<Self>) {
+        self.update = update;
+        cx.notify();
+        match self.update.clone() {
+            Update::Available(release) => {
+                let tried = self.saved.installed.as_ref() == Some(&release.version);
+                if self.saved.auto_update && !tried {
+                    self.install(release, cx);
+                }
+            }
+            Update::Ready(version) => {
+                self.saved.installed = Some(version.clone());
+                self.saved.save();
+                if self.restart {
+                    self.restart_into_new(false, cx);
+                } else if self.window.is_some() {
+                    let _ = self.messages.try_send(Message::Notify {
+                        title: format!("INZONE Desk {version} 준비됨"),
+                        text: "다시 켜면 새 버전으로 바뀝니다.".into(),
+                    });
+                } else {
+                    self.restart_unseen(cx);
+                }
+            }
+            Update::Failed(_) => self.restart = false,
+            Update::Idle | Update::Checking | Update::Latest | Update::Installing(_) => {}
+        }
+    }
+
+    fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        self.update = Update::Checking;
+        cx.notify();
+        self.in_background(|| {
+            Ok(match update::latest()? {
+                Some(release) => Update::Available(release),
+                None => Update::Latest,
+            })
+        });
+    }
+
+    fn install(&mut self, release: Release, cx: &mut Context<Self>) {
+        self.update = Update::Installing(release.version.clone());
+        cx.notify();
+        self.in_background(move || {
+            update::install(&release)?;
+            Ok(Update::Ready(release.version))
+        });
+    }
+
+    fn in_background(&self, work: impl FnOnce() -> anyhow::Result<Update> + Send + 'static) {
+        let messages = self.messages.clone();
+        std::thread::spawn(move || {
+            let done = work().unwrap_or_else(|error| Update::Failed(error.to_string()));
+            let _ = messages.send_blocking(Message::Update(done));
+        });
+    }
+
+    /// 창을 숨겨 두었을 때만 방해 없이 다시 켠다.
+    fn restart_unseen(&mut self, cx: &mut Context<Self>) {
+        if self.window.is_none() && self.opening.is_none() {
+            self.restart_into_new(true, cx);
+        }
+    }
+
+    fn restart_into_new(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.saved.save();
+        match update::start_new(hidden) {
+            Ok(()) => cx.quit(),
+            Err(_) => {
+                self.update = Update::Failed("새 버전을 켤 수 없습니다".into());
+                cx.notify();
+            }
         }
     }
 

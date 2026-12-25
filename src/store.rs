@@ -36,6 +36,9 @@ pub struct Saved {
     pub full_alert: bool,
     /// 이름이 Windows와 동기화된다는 안내를 확인했는지. 그 전에는 Windows 이름을 바꾸지 않는다.
     pub names_told: bool,
+    pub auto_update: bool,
+    /// 마지막으로 바꿔 넣은 버전. 바꿨는데도 옛 버전이면 스스로 되풀이하지 않는다.
+    pub installed: Option<String>,
     pub dongles: BTreeMap<String, Known>,
 }
 
@@ -47,6 +50,8 @@ impl Default for Saved {
             on_top: true,
             full_alert: true,
             names_told: false,
+            auto_update: true,
+            installed: None,
             dongles: BTreeMap::new(),
         }
     }

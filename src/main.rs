@@ -12,6 +12,7 @@ mod protocol;
 mod settings;
 mod store;
 mod tray;
+mod update;
 mod view;
 
 use app::{Battery, MenuAction, Message};
@@ -22,6 +23,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitFo
 use windows_core::{Owned, PCWSTR, w};
 
 fn main() {
+    update::finish();
     let Some(show_again) = first_instance() else {
         return; // 이미 떠 있는 쪽이 창을 보여 준다
     };
@@ -57,7 +59,9 @@ fn main() {
                     return cx.quit();
                 }
             };
-            battery.update(cx, |battery, cx| battery.show(cx));
+            if !std::env::args().any(|a| a == update::HIDDEN) {
+                battery.update(cx, |battery, cx| battery.show(cx));
+            }
 
             let tooltip = tray.clone();
             cx.observe(&battery, move |battery, cx| {
@@ -96,8 +100,12 @@ fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App
         Message::Dongle(session, event) => battery.received(session, event, cx),
         Message::Toggle | Message::Menu(MenuAction::Toggle) => battery.toggle(cx),
         Message::Show => battery.show(cx),
+        Message::Update(update) => battery.updated(update, cx),
+        Message::UpdateNow => battery.update_now(cx),
+        Message::UpdateDue => battery.update_due(cx),
         Message::Notify { title, text } => tray.notify(&title, &text),
         Message::Menu(MenuAction::FullAlert(on)) => battery.set_full_alert(on),
+        Message::Menu(MenuAction::AutoUpdate(on)) => battery.set_auto_update(on),
         Message::Menu(MenuAction::OnTop(on)) => battery.set_on_top(on, cx),
         Message::Menu(MenuAction::AutoSwitch(on)) => battery.set_auto_switch(on),
         Message::Menu(MenuAction::Autostart(on)) => {
