@@ -314,12 +314,13 @@ impl Battery {
 
 fn remember(known: &mut Known, levels: Levels) {
     let at = unix_now();
-    for (last, percent) in known.last.iter_mut().zip(levels.percent) {
-        *last = percent.map(|percent| Reading { percent, at }).or(*last);
-    }
-    for (drain, percent) in known.drains.iter_mut().zip(levels.percent) {
-        if let Some(percent) = percent {
-            drain.add(Reading { percent, at });
+    for (i, percent) in levels.percent.into_iter().enumerate() {
+        let Some(percent) = percent else { continue };
+        let now = Reading { percent, at };
+        let last = known.last[i].replace(now);
+        // 케이스는 소모를 재지 않는다
+        if let Some(drain) = known.drains.get_mut(i) {
+            drain.add(last, now);
         }
     }
 }
@@ -344,12 +345,19 @@ fn row(one: &Connected, known: &Known, name: String, playing: bool) -> Row {
         let note = if charging {
             "충전 중".into()
         } else if i < 2 && away[i] {
-            // 이어폰은 케이스에 넣으면 꺼져 충전 신호를 보내지 못한다
-            "케이스 충전 추정".into()
+            // 케이스에 넣은 것과 전원이 꺼진 것은 구분되지 않는다
+            let last = known.last[i];
+            match last.and_then(|last| known.drains[i].estimate(last, unix_now())) {
+                Some(percent) => format!("충전했다면 약 {percent}%"),
+                None => "꺼짐 또는 케이스 안".into(),
+            }
         } else if i < 2 && live {
-            known.drains[i]
-                .per_hour()
-                .map_or("소모 측정 중".into(), |r| format!("시간당 {r:.1}%"))
+            let drain = &known.drains[i];
+            match (drain.per_hour(), drain.charged) {
+                (Some(rate), _) => format!("시간당 {rate:.1}%"),
+                (None, Some(c)) => format!("{}분 동안 +{}% 충전", c.seconds / 60, c.gained),
+                (None, None) => "소모 측정 중".into(),
+            }
         } else {
             String::new()
         };
@@ -465,7 +473,7 @@ mod tests {
         assert_eq!(row.status, "소리 출력 중");
         assert_eq!((row.buds[0].percent, row.buds[0].live), (Some(79), true));
         assert_eq!((row.buds[1].percent, row.buds[1].live), (Some(70), false));
-        assert_eq!(row.buds[1].note, "케이스 충전 추정");
+        assert_eq!(row.buds[1].note, "꺼짐 또는 케이스 안");
     }
 
     #[test]
