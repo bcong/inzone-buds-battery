@@ -32,6 +32,60 @@ pub struct Known {
     pub name: Option<String>,
 }
 
+/// 배터리 말고 켜고 끌 수 있는 알림
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Alert {
+    Switch,
+    Shortcut,
+    Deck,
+    Game,
+    Update,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Alerts {
+    switch: bool,
+    shortcut: bool,
+    deck: bool,
+    game: bool,
+    update: bool,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            switch: true,
+            shortcut: true,
+            deck: true,
+            game: true,
+            update: true,
+        }
+    }
+}
+
+impl Alerts {
+    pub fn on(&self, alert: Alert) -> bool {
+        match alert {
+            Alert::Switch => self.switch,
+            Alert::Shortcut => self.shortcut,
+            Alert::Deck => self.deck,
+            Alert::Game => self.game,
+            Alert::Update => self.update,
+        }
+    }
+
+    pub fn set(&mut self, alert: Alert, on: bool) {
+        *match alert {
+            Alert::Switch => &mut self.switch,
+            Alert::Shortcut => &mut self.shortcut,
+            Alert::Deck => &mut self.deck,
+            Alert::Game => &mut self.game,
+            Alert::Update => &mut self.update,
+        } = on;
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
@@ -41,6 +95,7 @@ pub struct Saved {
     pub full_alert: bool,
     /// 이 퍼센트까지 줄면 알린다. 0이면 알리지 않는다.
     pub low_alert: u8,
+    pub alerts: Alerts,
     /// 배터리 숫자만 보이는 작은 창
     pub mini: bool,
     /// 이름이 Windows와 동기화된다는 안내를 확인했는지. 그 전에는 Windows 이름을 바꾸지 않는다.
@@ -65,6 +120,7 @@ impl Default for Saved {
             on_top: true,
             full_alert: true,
             low_alert: 20,
+            alerts: Alerts::default(),
             mini: false,
             names_told: false,
             auto_update: true,
@@ -97,6 +153,31 @@ impl Saved {
     pub fn save(&self) {
         if let (Some(path), Ok(json)) = (path(), serde_json::to_vec(self)) {
             let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_start_with_every_alert_on() {
+        let all = [
+            Alert::Switch,
+            Alert::Shortcut,
+            Alert::Deck,
+            Alert::Game,
+            Alert::Update,
+        ];
+        let mut saved: Saved = serde_json::from_str("{}").unwrap();
+        assert!(all.iter().all(|a| saved.alerts.on(*a)));
+        for alert in all {
+            saved.alerts.set(alert, false);
+            let json = serde_json::to_string(&saved).unwrap();
+            let read: Saved = serde_json::from_str(&json).unwrap();
+            assert_eq!(all.iter().filter(|a| !read.alerts.on(**a)).count(), 1);
+            saved.alerts.set(alert, true);
         }
     }
 }

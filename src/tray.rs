@@ -11,7 +11,7 @@ use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, Pre
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
-    NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_INFO, NIIF_INFO, NIIF_NOSOUND, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
@@ -148,12 +148,16 @@ impl Tray {
     }
 
     /// Windows 알림을 띄운다. 알림을 꺼 둔 PC에서는 조용히 지나간다.
-    pub fn notify(&self, title: &str, text: &str) {
+    pub fn notify(&self, title: &str, text: &str, quiet: bool) {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: HWND(self.icon.window_handle()),
             uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO,
+            dwInfoFlags: if quiet {
+                NIIF_INFO | NIIF_NOSOUND
+            } else {
+                NIIF_INFO
+            },
             ..Default::default()
         };
         copy_text(&mut data.szInfoTitle, title);
@@ -165,7 +169,7 @@ impl Tray {
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
         });
         if !shown {
-            eprintln!("알림을 띄우지 못했습니다: {title}");
+            eprintln!("알림을 띄우지 못했습니다: {title} / {text}");
         }
     }
 

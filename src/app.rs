@@ -10,7 +10,7 @@ use crate::news;
 use crate::protocol::{Levels, Link, Reply};
 use crate::settings::{self, Values, WINDOWS_VOLUME};
 use crate::shortcuts::{self, Action, Shortcuts};
-use crate::store::{Known, Saved};
+use crate::store::{Alert, Known, Saved};
 use crate::update::{self, Release, Update};
 use crate::view::{self, View};
 use async_channel::Sender;
@@ -38,6 +38,8 @@ pub enum Message {
     Notify {
         title: String,
         text: String,
+        /// 방금 한 일을 알릴 뿐이면 소리를 내지 않는다
+        quiet: bool,
     },
     /// 정해 둔 게임 가운데 지금 켜진 것의 파일 이름
     Playing(BTreeSet<String>),
@@ -150,6 +152,8 @@ pub struct Battery {
     watched: Watched,
     /// 켜져 있는 게임. 아직 확인하지 못했으면 `None`이고 그동안은 설정을 되돌리지 않는다.
     playing: Option<BTreeSet<String>>,
+    /// 곧 띄울 알림. 잇따라 누르면 마지막 것만 띄운다.
+    saying: BTreeMap<Alert, Task<()>>,
     /// Stream Deck 플러그인이 마지막으로 물어본 때
     deck_seen: Option<Instant>,
     connected: Vec<Connected>,
@@ -205,6 +209,7 @@ impl Battery {
             news,
             watched,
             playing: None,
+            saying: BTreeMap::new(),
             deck_seen: None,
             connected: Vec::new(),
             sessions: 0,
@@ -344,7 +349,7 @@ impl Battery {
                 }
                 if before != Some(link.any()) {
                     let endpoint = one.dongle.endpoint.clone();
-                    self.follow(endpoint, before, link.any());
+                    self.follow(endpoint, before, link.any(), cx);
                 }
             }
         }
@@ -355,7 +360,13 @@ impl Battery {
     }
 
     /// 버즈가 연결되거나 끊기면 Windows 기본 출력을 맞춘다.
-    fn follow(&self, endpoint: Option<String>, before: Option<bool>, now: bool) {
+    fn follow(
+        &mut self,
+        endpoint: Option<String>,
+        before: Option<bool>,
+        now: bool,
+        cx: &mut Context<Self>,
+    ) {
         // 막 켰을 때는 모든 동글이 첫 대답을 한 뒤에 판단한다
         let waiting = before.is_none() && self.connected.iter().any(|c| c.link.is_none());
         let Some(changed) = endpoint.filter(|_| self.saved.auto_switch && !waiting) else {
@@ -364,8 +375,51 @@ impl Battery {
         let buds = self.outputs();
         let current = audio::default_output();
         if let Some(target) = audio::target(&changed, before, now, &buds, current.as_deref()) {
-            let _ = audio::switch_to(&target, &buds);
+            if audio::switch_to(&target, &buds).is_err() {
+                return;
+            }
+            let one = |c: &&Connected| c.dongle.endpoint.as_ref() == Some(&target);
+            if let Some(one) = self.connected.iter().find(one) {
+                let name = self.name_of(&one.dongle.usb_id);
+                let title = "소리 자동 전환".into();
+                self.say(
+                    Alert::Switch,
+                    title,
+                    format!("이제 {name}에서 소리가 나옵니다"),
+                    cx,
+                );
+            }
         }
+    }
+
+    fn name_of(&self, usb_id: &str) -> String {
+        full_name(self.rows.iter().find(|r| r.usb_id == usb_id))
+    }
+
+    /// 켜 둔 알림이면 띄운다. 음량을 여러 번 누를 때 알림이 쌓이지 않게 잠깐 모은다.
+    fn say(&mut self, alert: Alert, title: String, text: String, cx: &mut Context<Self>) {
+        if !self.saved.alerts.on(alert) {
+            return;
+        }
+        let messages = self.messages.clone();
+        let task = cx.background_spawn({
+            let wait = cx.background_executor().timer(SETTLE);
+            async move {
+                wait.await;
+                let quiet = true;
+                let _ = messages.try_send(Message::Notify { title, text, quiet });
+            }
+        });
+        self.saying.insert(alert, task);
+    }
+
+    pub fn set_alert(&mut self, alert: Alert, on: bool, cx: &mut Context<Self>) {
+        self.saved.alerts.set(alert, on);
+        if !on {
+            self.saying.remove(&alert);
+        }
+        self.saved.save();
+        cx.notify();
     }
 
     /// 버즈의 출력 장치마다 지금 연결돼 있는지
@@ -598,7 +652,11 @@ impl Battery {
                 if self.restart {
                     self.restart_into_new(false, cx);
                 } else if self.window.is_some() {
+                    if !self.saved.alerts.on(Alert::Update) {
+                        return;
+                    }
                     let _ = self.messages.try_send(Message::Notify {
+                        quiet: false,
                         title: format!("INZONE Desk {version} 준비됨"),
                         text: "다시 켜면 새 버전으로 바뀝니다.".into(),
                     });
@@ -715,14 +773,23 @@ impl Battery {
                 (c.dongle.usb_id.clone(), values)
             })
             .collect();
+        let mut changed = false;
         for (usb_id, values) in linked {
             let known = self.saved.dongles.entry(usb_id.clone()).or_default();
             let changes = games::follow(game.as_ref(), &values, &mut known.borrowed);
             for (id, value) in changes {
                 self.change(&usb_id, id, value, cx);
+                changed = true;
             }
         }
         self.unsaved = true;
+        if changed {
+            let (title, text) = match game {
+                Some(game) => (game.name, "게임에 맞춰 버즈 설정을 바꿨습니다"),
+                None => ("게임 설정 끝".into(), "버즈 설정을 원래대로 돌렸습니다"),
+            };
+            self.say(Alert::Game, title, text.into(), cx);
+        }
     }
 
     /// 게임을 더하거나 고친다. `None`이면 지운다.
@@ -767,6 +834,7 @@ impl Battery {
             let low: Vec<String> = low.collect();
             let row = self.rows.iter().find(|r| r.usb_id == one.dongle.usb_id);
             let _ = self.messages.try_send(Message::Notify {
+                quiet: false,
                 title: format!("{} 배터리 부족", full_name(row)),
                 text: low.join(", "),
             });
@@ -801,6 +869,7 @@ impl Battery {
                     )
                 };
                 let _ = self.messages.try_send(Message::Notify {
+                    quiet: false,
                     title: format!("{} {what}", full_name(row)),
                     text: text.into(),
                 });
@@ -983,12 +1052,8 @@ impl Battery {
         let Some(action) = self.shortcuts.action(id) else {
             return;
         };
-        if let Err(why) = self.act(action, None, cx) {
-            let _ = self.messages.try_send(Message::Notify {
-                title: action.label().into(),
-                text: why.into(),
-            });
-        }
+        let done = self.act(action, None, cx);
+        self.say_done(Alert::Shortcut, action, done, cx);
     }
 
     /// 단축키와 Stream Deck이 가리키는 버즈: 소리가 나가는 버즈, 아니면 연결된 첫 버즈
@@ -1001,18 +1066,33 @@ impl Battery {
             .or(first)
     }
 
-    /// 단축키나 Stream Deck 단추 하나. 꺼져 있는 버즈는 건드리지 않는다.
+    /// 단축키나 Stream Deck으로 한 일. 창을 여닫는 것은 바로 보이므로 알리지 않는다.
+    fn say_done(
+        &mut self,
+        alert: Alert,
+        action: Action,
+        done: Result<Option<(String, String)>, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match done {
+            Ok(None) => {}
+            Ok(Some((name, text))) => self.say(alert, name, text, cx),
+            Err(why) => self.say(alert, action.label().into(), why.into(), cx),
+        }
+    }
+
+    /// 단축키나 Stream Deck 단추 하나. 알릴 버즈 이름과 한 일을 돌려준다. 꺼져 있는 버즈는 건드리지 않는다.
     fn act(
         &mut self,
         action: Action,
         usb_id: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<(String, String)>, &'static str> {
         const OFF: &str = "연결된 버즈가 없습니다";
         const UNREAD: &str = "버즈의 설정을 아직 읽지 못했습니다";
         if action == Action::Window {
             self.toggle(cx);
-            return Ok(());
+            return Ok(None);
         }
         let chosen = match usb_id {
             Some(id) => {
@@ -1024,9 +1104,10 @@ impl Battery {
         };
         let one = chosen.ok_or(OFF)?;
         let id = one.dongle.usb_id.clone();
+        let name = self.name_of(&id);
         let values = self.values(&id);
         let (item, value) = match action {
-            Action::Window => return Ok(()),
+            Action::Window => return Ok(None),
             Action::Output => {
                 let endpoint = one.dongle.endpoint.as_deref();
                 let endpoint = endpoint.ok_or("이 버즈의 소리 장치가 꺼져 있습니다")?;
@@ -1035,7 +1116,7 @@ impl Battery {
                         .map_err(|_| "소리 출력을 바꾸지 못했습니다")?;
                 }
                 self.refresh(cx);
-                return Ok(());
+                return Ok(Some((name, "이제 여기서 소리가 나옵니다".into())));
             }
             Action::Noise => (settings::NOISE, settings::next_noise(&values)),
             Action::Mic => (settings::MIC, settings::flipped_mic(&values)),
@@ -1043,10 +1124,11 @@ impl Battery {
             Action::VolumeDown => (settings::VOLUME, settings::louder(&values, -VOLUME_STEP)),
         };
         let value = value.ok_or(UNREAD)?;
+        let text = settings::told(item, &value);
         if values.get(&item) != Some(&value) {
             self.change(&id, item, value, cx);
         }
-        Ok(())
+        Ok(text.map(|text| (name, text)))
     }
 
     /// 연결된 버즈 가운데 지금 소리가 나가는 버즈의 다음 것
@@ -1068,7 +1150,10 @@ impl Battery {
             let Some(action) = Action::from_key(action) else {
                 return Some("이 버전에 없는 기능입니다");
             };
-            self.act(action, request.buds.as_deref(), cx).err()
+            let done = self.act(action, request.buds.as_deref(), cx);
+            let error = done.as_ref().err().copied();
+            self.say_done(Alert::Deck, action, done, cx);
+            error
         });
         let output = audio::default_output();
         let main = self.main_buds().map(|c| c.dongle.usb_id.clone());
@@ -1151,6 +1236,9 @@ impl Battery {
         self.saved.position = to;
     }
 }
+
+/// 알림을 모으는 시간
+const SETTLE: Duration = Duration::from_millis(400);
 
 /// 단축키 한 번에 바뀌는 버즈 음량(30칸 중)
 const VOLUME_STEP: i8 = 2;

@@ -238,6 +238,13 @@ pub fn louder(values: &Values, by: i8) -> Option<Vec<u8>> {
     Some(value)
 }
 
+/// "소음 제어: 주변 소리"처럼 바꾼 항목 하나를 알리는 말
+pub fn told(id: u8, value: &[u8]) -> Option<String> {
+    let line = LINES.iter().chain([&MIC_LINE]).find(|l| l.id == id)?;
+    let text = line.text(&Values::from([(id, value.to_vec())]))?;
+    Some(format!("{}: {text}", line.label))
+}
+
 pub fn volume_muted(values: &Values) -> bool {
     values.get(&VOLUME).is_some_and(|v| v.first() == Some(&1))
 }

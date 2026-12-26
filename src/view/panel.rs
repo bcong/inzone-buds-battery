@@ -10,6 +10,7 @@ use crate::history::{self, Day};
 use crate::news;
 use crate::settings::{self, Control, LINES, Line, MIC_LINE, Values};
 use crate::shortcuts::{self, Action};
+use crate::store::Alert;
 use crate::tray;
 use crate::update::{self, Update};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
@@ -38,6 +39,7 @@ const CHART: f32 = 178.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Options {
     General,
+    Alerts,
     Keys,
     Games,
 }
@@ -585,13 +587,15 @@ impl View {
         };
         let choices = vec![
             ("settings-2", "일반", show(Options::General)),
-            ("keyboard", "단축키·Stream Deck", show(Options::Keys)),
+            ("bell", "알림", show(Options::Alerts)),
+            ("keyboard", "단축키", show(Options::Keys)),
             ("gamepad-2", "게임", show(Options::Games)),
         ];
         let (at, lines) = match self.options {
             Options::General => (0, self.draw_general(colors, cx).into_any_element()),
-            Options::Keys => (1, self.draw_shortcuts(colors, cx).into_any_element()),
-            Options::Games => (2, self.draw_games(colors, cx).into_any_element()),
+            Options::Alerts => (1, self.draw_alerts(colors, cx).into_any_element()),
+            Options::Keys => (2, self.draw_shortcuts(colors, cx).into_any_element()),
+            Options::Games => (3, self.draw_games(colors, cx).into_any_element()),
         };
         let tabs = parts::tabs("options tabs", at, choices, colors);
         panel(colors)
@@ -683,13 +687,6 @@ impl View {
                 MenuAction::AutoSwitch(!saved.auto_switch),
             ),
             (
-                "bell",
-                "충전 완료 알림",
-                "케이스 안 버즈가 100%가 되면 알려 줍니다",
-                saved.full_alert,
-                MenuAction::FullAlert(!saved.full_alert),
-            ),
-            (
                 "download",
                 "자동 업데이트",
                 "새 버전을 받아 두고 다시 켤 때 바꿉니다",
@@ -713,7 +710,6 @@ impl View {
         ];
         let messages = self.battery.read(cx).messages().clone();
         let version = self.draw_update(colors, cx);
-        let low = self.draw_low_alert(colors, cx);
         let lines = options.map(|(picture, label, about, on, action)| {
             let messages = messages.clone();
             option(picture, label, about, colors).child(switch(label, on, colors).on_click(
@@ -722,9 +718,65 @@ impl View {
                 },
             ))
         });
-        let mut lines: Vec<Div> = lines.into_iter().chain([version]).collect();
-        lines.insert(2, low);
-        list("general", lines, colors)
+        list("general", lines.into_iter().chain([version]), colors)
+    }
+
+    /// 알림마다 한 줄. 배터리 부족만 켜고 끄는 대신 퍼센트를 고른다.
+    fn draw_alerts(&self, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let others = [
+            (
+                Alert::Switch,
+                "arrow-left-right",
+                "소리 자동 전환",
+                "소리가 다른 버즈로 옮겨 가면",
+            ),
+            (
+                Alert::Shortcut,
+                "keyboard",
+                "단축키 실행",
+                "단축키로 바꾼 값이나 바꾸지 못한 까닭",
+            ),
+            (
+                Alert::Deck,
+                "layout-grid",
+                "Stream Deck 실행",
+                "단추로 바꾼 값이나 바꾸지 못한 까닭",
+            ),
+            (
+                Alert::Game,
+                "gamepad-2",
+                "게임별 설정",
+                "게임에 맞춰 바꾸거나 되돌리면",
+            ),
+            (
+                Alert::Update,
+                "download",
+                "업데이트 준비",
+                "새 버전을 받아 두어 다시 켜면 될 때",
+            ),
+        ];
+        let saved = self.battery.read(cx).saved.clone();
+        let messages = self.battery.read(cx).messages().clone();
+        let full = saved.full_alert;
+        let about = "케이스 안 버즈가 100%가 되면";
+        let full = option("battery-charging", "충전 완료", about, colors).child(
+            switch("full", full, colors).on_click(move |_, _, _| {
+                let _ = messages.try_send(Message::Menu(MenuAction::FullAlert(!full)));
+            }),
+        );
+        let mut lines = vec![full, self.draw_low_alert(colors, cx)];
+        for (alert, picture, label, about) in others {
+            let on = saved.alerts.on(alert);
+            let flip = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.battery
+                    .update(cx, |battery, cx| battery.set_alert(alert, !on, cx));
+            });
+            lines.push(
+                option(picture, label, about, colors)
+                    .child(switch(label, on, colors).on_click(flip)),
+            );
+        }
+        list("alerts", lines, colors)
     }
 
     fn draw_low_alert(&self, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -737,8 +789,8 @@ impl View {
                     .update(cx, |battery, cx| battery.set_low_alert(percent, cx));
             })));
         }
-        let about = "이만큼 남으면 한 번 알려 줍니다";
-        option("battery-low", "배터리 부족 알림", about, colors).child(group)
+        let about = "이만큼 남으면 한 번";
+        option("battery-low", "배터리 부족", about, colors).child(group)
     }
 
     /// 날마다 양쪽이 시간당 몇 퍼센트씩 닳았는지
@@ -901,7 +953,7 @@ impl View {
     }
 }
 
-/// 어느 쪽을 봐도 같은 높이. 일곱 줄인 일반이 가장 길다.
+/// 어느 쪽을 봐도 같은 높이. 일곱 줄인 알림이 가장 길다.
 pub(super) const OPTIONS_HEIGHT: f32 = 42. + 8. + OPTION * 7. + 20. + 2.;
 
 /// 그림, 이름과 설명이 있는 옵션 한 줄

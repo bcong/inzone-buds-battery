@@ -2,7 +2,7 @@
   "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
   "UUID": "com.bcong.inzone-desk",
   "Name": "INZONE Desk",
-  "Version": "1.6.0.0",
+  "Version": "1.7.0.0",
   "Author": "bcong",
   "Description": "소니 INZONE Buds 여러 대의 배터리를 보고 소음 제어, 마이크, 음량을 바꿉니다. INZONE Desk 프로그램이 켜져 있어야 합니다.",
   "URL": "https://github.com/bcong/inzone-desk",

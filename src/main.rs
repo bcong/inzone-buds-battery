@@ -113,7 +113,7 @@ fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App
         }
         Message::UpdateNow => battery.update_now(cx),
         Message::UpdateDue => battery.update_due(cx),
-        Message::Notify { title, text } => tray.notify(&title, &text),
+        Message::Notify { title, text, quiet } => tray.notify(&title, &text, quiet),
         Message::Menu(MenuAction::FullAlert(on)) => battery.set_full_alert(on),
         Message::Menu(MenuAction::AutoUpdate(on)) => battery.set_auto_update(on),
         Message::Menu(MenuAction::OnTop(on)) => battery.set_on_top(on, cx),
